@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>图鉴调色面板</title>
+<style>
+  :root{
+    --bg:#f4f6fa; --card:#fff; --ink:#16202e; --ink2:#5a6b85; --ink3:#8a97ac;
+    --line:#e4eaf2; --accent:#2f80d8; --accent-soft:#eaf2fc; --danger:#b91c1c;
+  }
+  body.dark{
+    --bg:#12161d; --card:#1a2029; --ink:#e6ebf2; --ink2:#9aa8bd; --ink3:#6b7a90;
+    --line:#2a323d; --accent:#5aa9f8; --accent-soft:#1c2a3a; --danger:#f87171;
+  }
+  *,*::before,*::after{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    line-height:1.6;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1060px;margin:0 auto;padding:20px clamp(14px,3vw,28px) 48px}
+  header h1{margin:0;font-size:clamp(19px,2.4vw,25px);font-weight:800}
+  header p{margin:5px 0 0;color:var(--ink2);font-size:13.5px}
+  .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:18px 0 16px}
+  select,.btn{font:inherit;font-size:13px;padding:7px 11px;color:var(--ink);
+    background:var(--card);border:1px solid var(--line);border-radius:9px;cursor:pointer}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .btn.danger{color:var(--danger);border-color:var(--danger)}
+  .btn:hover{filter:brightness(.96)}
+  .grid{display:grid;gap:18px;grid-template-columns:minmax(0,1fr) minmax(0,370px);
+    align-items:start}
+  @media (max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;
+    padding:16px 18px}
+  .card+.card{margin-top:16px}
+  .card h2{margin:0 0 12px;font-size:14px;font-weight:700;display:flex;
+    align-items:center;gap:8px}
+  .card h2::before{content:"";width:7px;height:7px;background:var(--accent);
+    transform:rotate(45deg);border-radius:1px}
+  .row{display:grid;grid-template-columns:54px 1fr auto auto;gap:10px;
+    align-items:center;padding:7px 0;border-bottom:1px solid var(--line)}
+  .row:last-child{border-bottom:0}
+  .row input[type=color]{width:54px;height:30px;padding:0;cursor:pointer;
+    border:1px solid var(--line);border-radius:7px;background:var(--card)}
+  .row .name{font-size:13px}
+  .row .hex{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;
+    color:var(--ink2);min-width:74px;text-align:right}
+  .row .undo{border:0;background:transparent;color:var(--ink3);cursor:pointer;
+    font-size:12px;padding:3px 6px;border-radius:6px}
+  .row .undo:hover{color:var(--accent);background:var(--accent-soft)}
+  .row .undo.on{color:var(--accent);font-weight:700}
+  .field{display:flex;align-items:center;gap:12px;padding:9px 0}
+  .field label{font-size:13px;width:96px;flex:0 0 auto}
+  .field input[type=range]{flex:1;accent-color:var(--accent)}
+  .field .val{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;
+    color:var(--ink2);width:34px;text-align:right}
+  .tones{display:flex;flex-wrap:wrap;gap:8px}
+  .tone{font:inherit;font-size:13px;padding:8px 14px;color:var(--ink);
+    background:var(--card);border:1px solid var(--line);border-radius:999px;cursor:pointer}
+  .tone[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+  .shot-wrap{border:2px solid var(--line);border-radius:12px;padding:10px;
+    background:var(--card)}
+  .shot{display:block;width:100%;height:auto;border-radius:6px}
+  .cap{margin:9px 2px 0;font-size:12px;color:var(--ink3);text-align:center}
+  .hint{margin:12px 0 0;font-size:12.5px;color:var(--ink2)}
+  .hint code{background:var(--accent-soft);border-radius:4px;padding:1px 5px;font-size:12px}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(16px);
+    background:var(--ink);color:var(--bg);font-size:13px;padding:9px 16px;border-radius:9px;
+    opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:50}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .savebar{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;gap:10px;
+    align-items:center;padding:12px 14px;margin:-20px -14px 16px;
+    background:var(--bg);border-bottom:1px solid var(--line)}
+  .savebar .st{font-size:12.5px;color:var(--ink2)}
+  .savebar .st.dirty{color:var(--danger);font-weight:700}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="savebar">
+    <button class="btn primary" id="save" type="button">保存</button>
+    <button class="btn" id="reload" type="button">重新读取</button>
+    <button class="btn danger" id="reset-all" type="button">全部默认</button>
+    <span class="st" id="status">已保存</span>
+  </div>
+
+  <header>
+    <h1>图鉴调色面板</h1>
+    <p>10 个部位随便拖色，右边实时重画。改完点右上角「保存」写进插件。</p>
+  </header>
+
+  <div class="grid">
+    <div>
+      <section class="card">
+        <h2>配色</h2>
+        <div id="colors"></div>
+        <p class="hint">
+          拖色块就换色，<b>记得点上面的「保存」</b>才写进插件。
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>明暗与层次</h2>
+        <div class="field">
+          <label for="r-card">卡片不透明度</label>
+          <input type="range" id="r-card" min="20" max="100" step="1" />
+          <span class="val" id="v-card">92</span>
+        </div>
+        <div class="field">
+          <label for="r-ov">背景蒙版</label>
+          <input type="range" id="r-ov" min="0" max="100" step="1" />
+          <span class="val" id="v-ov">60</span>
+        </div>
+        <p class="hint">「背景蒙版」只在设了背景图时起作用：越高背景越淡、字越清楚。0 = 完全露出背景图。</p>
+      </section>
+
+      <section class="card">
+        <h2>整体基调</h2>
+        <div class="tones" id="tones">
+          <button class="tone" type="button" data-tone="auto" aria-pressed="true">跟随背景明暗</button>
+          <button class="tone" type="button" data-tone="light" aria-pressed="false">强制浅色</button>
+          <button class="tone" type="button" data-tone="dark" aria-pressed="false">强制深色</button>
+        </div>
+        <p class="hint">背景图一发深整张图就黑乎乎的——选「强制浅色」，它会在背景上铺一层可调厚度的白，文字固定走深色。</p>
+      </section>
+
+      <section class="card">
+        <h2>怎么打开</h2>
+        <p class="hint" style="margin-top:0">
+          推荐：AstrBot 面板 → 左下「扩展功能」→「图鉴外观」，不用记地址、不用密钥。<br>
+          也可以发 <code>/图鉴链接</code> 或 <code>/图鉴面板</code>，把里面那行
+          <code>http://127.0.0.1:端口/密钥/panel</code> 复制到浏览器打开。<br>
+          只监听 127.0.0.1，别的地方打不开，也不随公网隧道出去。<br>
+          <br>
+          <b>预览不依赖网络</b>——它是本地 canvas 按你这套颜色现画的，
+          所以直接双击这个 HTML 文件也能拖色看效果（用的是默认色）；<br>
+          要读取插件里的真实颜色、以及「保存」，必须从上面给的地址打开。
+        </p>
+      </section></div>
+
+    <section class="card">
+      <h2>预览</h2>
+      <div class="shot-wrap">
+        <img class="shot" id="shot" alt="图鉴预览" />
+      </div>
+      <p class="cap">实时渲染 · 这就是群里会看到的那张</p>
+      <p class="hint">
+        预览用的是精简示意指令表。要看真实长图（所有指令都列上），
+        在群里发 <code>/帮助图鉴</code>。
+      </p>
+    </section>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  "use strict";
+  var $ = function(id){ return document.getElementById(id); };
+  var toast = $("toast"), status = $("status");
+  var shot = $("shot");
+
+  // AstrBot 插件自己的 HTTP 服务：只绑 127.0.0.1，密钥在 URL 路径里。
+  // 这两个值由 /图鉴链接 给出；改这里就能适配端口变化。
+  // 端口和密钥由服务端注入（page.py 的 _serve_panel 替换占位符）。
+  // 没注入时（例如直接双击本文件）用兜底值，页面仍能看本地示意预览；
+  // 读真实配置和保存需要从插件给出的 /panel 地址打开。
+  var PORT = (typeof __PORT__ === "number") ? __PORT__ : 41783;
+  var KEY  = "__KEY__";
+  if(KEY === ("__KE" + "Y__")) KEY = "";
+
+  var PARTS = [
+    ["背景","背景渐变起点"],["标题","大标题"],["副标题","标题下小字"],
+    ["区块","分区名"],["指令","指令名"],["描述","指令描述"],
+    ["强调","竖条/高亮"],["卡片","卡片底色"],["边框","卡片描边"],
+    ["页脚","底部那行"]
+  ];
+
+  var state = {
+    colors: {}, custom: {}, tone: "auto",
+    card_opacity: 92, bg_overlay_strength: 60, dirty: false
+  };
+  var timer = null;
+
+  function base(){
+    if(!KEY) return null;
+    return "http://127.0.0.1:" + PORT + "/" + KEY;
+  }
+  // 密钥没注入成功时（比如直接双击这个 HTML 文件打开的），
+  // 预览照样能用（canvas 本地画），只是不能保存。
+
+  function show(msg, bad){
+    toast.textContent = msg;
+    toast.classList.add("show");
+    clearTimeout(show._t);
+    show._t = setTimeout(function(){ toast.classList.remove("show"); }, 2000);
+    if(bad) status.textContent = msg;
+  }
+
+  function markDirty(){
+    state.dirty = true;
+    status.textContent = "有改动没保存";
+    status.classList.add("dirty");
+  }
+  function markClean(label){
+    state.dirty = false;
+    status.textContent = label || "已保存";
+    status.classList.remove("dirty");
+  }
+
+  function esc(s){
+    return String(s==null?"":s).replace(/[&<>"']/g, function(c){
+      return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
+    });
+  }
+
+  // ---------- 渲染控件 ----------
+  function renderColors(){
+    var h = [];
+    PARTS.forEach(function(p){
+      var key = p[0];
+      var hex = state.colors[key] || "#000000";
+      var on = state.custom[key] ? " on" : "";
+      h.push(
+        '<div class="row">' +
+          '<input type="color" data-key="'+esc(key)+'" value="'+esc(hex)+'" aria-label="'+esc(p[1])+'">' +
+          '<span class="name">'+esc(p[1])+'</span>' +
+          '<span class="hex" data-hex="'+esc(key)+'">'+esc(hex)+'</span>' +
+          '<button class="undo'+on+'" type="button" data-key="'+esc(key)+'" title="恢复默认">↺</button>' +
+        '</div>'
+      );
+    });
+    $("colors").innerHTML = h.join("");
+  }
+
+  function renderSliders(){
+    $("r-card").value = state.card_opacity;
+    $("v-card").textContent = state.card_opacity;
+    $("r-ov").value = state.bg_overlay_strength;
+    $("v-ov").textContent = state.bg_overlay_strength;
+  }
+
+  function renderTones(){
+    Array.prototype.forEach.call(document.querySelectorAll(".tone"), function(b){
+      b.setAttribute("aria-pressed", String(b.dataset.tone === state.tone));
+    });
+  }
+
+  // 把后端快照套进页面。启动时、保存后、点「重新读取」都走这里，
+  // 这样重新打开页面看到的一定是插件里真实的颜色，而不是写死的默认值。
+  function applyServerData(d){
+    if(!d || typeof d !== "object") return;
+    if(d.colors && typeof d.colors === "object") state.colors = d.colors;
+    if(d.custom && typeof d.custom === "object") state.custom = d.custom;
+    if(d.tone) state.tone = d.tone;
+    if(typeof d.card_opacity === "number") state.card_opacity = d.card_opacity;
+    if(typeof d.bg_overlay_strength === "number") state.bg_overlay_strength = d.bg_overlay_strength;
+    renderColors(); renderSliders(); renderTones(); drawPreview();
+  }
+
+  function loadFromServer(silent){
+    var b = base();
+    if(!b){
+      if(!silent) show("没有可用的服务地址（看上面的说明）", true);
+      return Promise.resolve(false);
+    }
+    return fetch(b + "/panel/style")
+      .then(function(r){ return r.ok ? r.json() : Promise.reject(r.status); })
+      .then(function(d){
+        applyServerData(d);
+        markClean("已同步");
+        if(!silent) show("已重新读取");
+        return true;
+      })
+      .catch(function(){
+        if(!silent) show("读取失败（可能插件没在跑）", true);
+        return false;
+      });
+  }
+
+  // ---------- 预览：本地用 canvas 画，不依赖后端 ----------
+  // 为什么本地画：这个文件是离线的，双击就开，不能指望后端一定在。
+  // 画的是同一套排版逻辑（标题 + 分区 + 卡片网格 + 页脚）。
+  function drawPreview(){
+    var c = document.createElement("canvas");
+    var W = 450, H = 800;
+    c.width = W; c.height = H;
+    var g = c.getContext("2d");
+    var col = state.colors;
+
+    // 背景：渐变（两个色）
+    var bg1 = col["背景"] || "#EEF5FF";
+    var bg2 = shade(bg1, -12);
+    var grad = g.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, bg1);
+    grad.addColorStop(1, bg2);
+    g.fillStyle = grad;
+    g.fillRect(0, 0, W, H);
+
+    var dark = luma(bg1) < 128;
+    var ink = dark ? "#f4f8ff" : (col["标题"] || "#0C1B33");
+
+    // 标题区
+    var px = 26;
+    g.fillStyle = col["强调"] || "#3B82F6";
+    roundRect(g, px, 26, 5, 56, 3); g.fill();
+
+    g.fillStyle = col["标题"] || (dark ? "#f4f8ff" : "#0C1B33");
+    g.font = "700 22px system-ui, sans-serif";
+    g.textBaseline = "top";
+    g.fillText("指令图鉴", px + 14, 28);
+
+    g.fillStyle = col["副标题"] || "#54658A";
+    g.font = "13px system-ui, sans-serif";
+    g.fillText("这里收录了我会的所有指令", px + 14, 58);
+
+    // 分隔线
+    g.strokeStyle = alpha(col["强调"] || "#3B82F6", .35);
+    g.lineWidth = 1;
+    g.beginPath(); g.moveTo(px, 96); g.lineTo(W - px, 96); g.stroke();
+
+    // 分区 + 卡片
+    var sections = [
+      {name: "常用小指令", cmds: [
+        ["/帮助图鉴","把我会的指令画成一张图"],
+        ["/天气","查一下明天下不下雨"],
+        ["/点歌","点一首喜欢的歌"],
+        ["/新闻","看今日头条"]]},
+      {name: "娱乐插件", cmds: [
+        ["/掷骰子","投一个 D100"],
+        ["/抽签","今日运势如何"],
+        ["/猜谜","出个字谜给你猜"]]}
+    ];
+
+    var y = 112;
+    var cardBg = col["卡片"] || "#FFFFFF";
+    var cardAlpha = state.card_opacity / 100;
+    var border = col["边框"] || "#C9DCF7";
+
+    sections.forEach(function(sec){
+      // 分区名
+      g.fillStyle = col["区块"] || (dark ? "#e2ecfc" : "#1E2F55");
+      g.font = "700 14px system-ui, sans-serif";
+      g.fillText("◆ " + sec.name, px, y);
+      y += 26;
+
+      sec.cmds.forEach(function(row){
+        var ch = 46;
+        // 卡片
+        g.fillStyle = alpha(cardBg, cardAlpha);
+        roundRect(g, px, y, W - px*2, ch, 7); g.fill();
+        g.strokeStyle = border; g.lineWidth = 1;
+        roundRect(g, px, y, W - px*2, ch, 7); g.stroke();
+
+        // 指令名
+        g.fillStyle = col["指令"] || "#2563EB";
+        g.font = "700 13px ui-monospace, Menlo, monospace";
+        g.fillText(row[0], px + 11, y + 9);
+
+        // 描述
+        g.fillStyle = col["描述"] || "#5A6B85";
+        g.font = "11px system-ui, sans-serif";
+        g.fillText(row[1], px + 11, y + 27);
+
+        y += ch + 8;
+      });
+      y += 12;
+    });
+
+    // 页脚
+    g.fillStyle = col["页脚"] || "#8794B3";
+    g.font = "10px system-ui, sans-serif";
+    g.textAlign = "center";
+    g.fillText("help_dex v0.8.0 · 娜莉灵 出品", W/2, H - 26);
+    g.fillText("配色面板：AstrBot 面板 → 插件 → help_dex → 行为", W/2, H - 12);
+    g.textAlign = "left";
+
+    shot.src = c.toDataURL("image/png");
+  }
+
+  function schedule(){
+    clearTimeout(timer);
+    timer = setTimeout(drawPreview, 120);
+  }
+
+  // ---------- 颜色工具 ----------
+  function hexToRgb(h){
+    h = String(h||"").replace("#","");
+    if(h.length === 3) h = h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
+    var n = parseInt(h, 16);
+    if(isNaN(n)) return [0,0,0];
+    return [(n>>16)&255, (n>>8)&255, n&255];
+  }
+  function rgbToHex(r,g,b){
+    return "#" + [r,g,b].map(function(v){
+      var s = Math.max(0,Math.min(255,Math.round(v))).toString(16);
+      return s.length<2 ? "0"+s : s;
+    }).join("");
+  }
+  function shade(h, amt){
+    var c = hexToRgb(h);
+    return rgbToHex(c[0]+amt, c[1]+amt, c[2]+amt);
+  }
+  function alpha(h, a){
+    var c = hexToRgb(h);
+    return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")";
+  }
+  function luma(h){
+    var c = hexToRgb(h);
+    return (0.299*c[0] + 0.587*c[1] + 0.114*c[2]);
+  }
+  function roundRect(g, x, y, w, h, r){
+    g.beginPath();
+    g.moveTo(x+r, y);
+    g.arcTo(x+w, y, x+w, y+h, r);
+    g.arcTo(x+w, y+h, x, y+h, r);
+    g.arcTo(x, y+h, x, y, r);
+    g.arcTo(x, y, x+w, y, r);
+    g.closePath();
+  }
+
+  // ---------- 事件 ----------
+  $("colors").addEventListener("input", function(e){
+    if(e.target.type !== "color") return;
+    var key = e.target.dataset.key;
+    state.colors[key] = e.target.value;
+    var hx = document.querySelector('[data-hex="'+key+'"]');
+    if(hx) hx.textContent = e.target.value;
+    var undo = e.target.parentNode.querySelector(".undo");
+    if(undo) undo.classList.add("on");
+    markDirty();
+    schedule();
+  });
+
+  $("colors").addEventListener("click", function(e){
+    if(!e.target.classList.contains("undo")) return;
+    var key = e.target.dataset.key;
+    state.colors[key] = DEFAULTS[key];
+    var inp = document.querySelector('input[data-key="'+key+'"]');
+    if(inp) inp.value = DEFAULTS[key];
+    var hx = document.querySelector('[data-hex="'+key+'"]');
+    if(hx) hx.textContent = DEFAULTS[key];
+    e.target.classList.remove("on");
+    delete state.custom[key];
+    markDirty();
+    schedule();
+  });
+
+  Array.prototype.forEach.call(
+    document.querySelectorAll('input[type=range]'), function(r){
+      r.addEventListener("input", function(){
+        if(r.id === "r-card"){ state.card_opacity = +r.value; $("v-card").textContent = r.value; }
+        else { state.bg_overlay_strength = +r.value; $("v-ov").textContent = r.value; }
+        markDirty();
+        schedule();
+      });
+    }
+  );
+
+  $("tones").addEventListener("click", function(e){
+    if(!e.target.classList.contains("tone")) return;
+    state.tone = e.target.dataset.tone;
+    renderTones();
+    markDirty();
+    schedule();
+  });
+
+  // ---------- 保存 / 读取（走后端接口） ----------
+  function buildPayload(){
+    var colors = {};
+    PARTS.forEach(function(p){
+      if(state.colors[p[0]]) colors[p[0]] = state.colors[p[0]];
+    });
+    return {
+      colors: colors,
+      tone: state.tone,
+      card_opacity: state.card_opacity,
+      bg_overlay_strength: state.bg_overlay_strength
+    };
+  }
+
+  $("save").addEventListener("click", function(){
+    var b = base();
+    if(!b){ show("先填端口和密钥（看上面的说明）", true); return; }
+    status.textContent = "保存中…";
+    fetch(b + "/panel/style", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(buildPayload())
+    }).then(function(r){
+      if(!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function(){
+      // 保存成功后重新拉一次快照：后端会 clamp 数值，重新打开页面时
+      // 也以服务端为准，避免「看着改了但下次打开又变回去」。
+      return loadFromServer(true);
+    }).then(function(){
+      markClean();
+      show("已保存，重载插件或发 /帮助图鉴 看效果");
+    }).catch(function(err){
+      status.textContent = "保存失败：" + err.message;
+      show("保存失败：" + err.message, true);
+    });
+  });
+
+  $("reload").addEventListener("click", function(){
+    loadFromServer(false);
+  });
+
+  $("reset-all").addEventListener("click", function(){
+    if(!confirm("全部恢复默认？")) return;
+    state.colors = {};
+    PARTS.forEach(function(p){ state.colors[p[0]] = DEFAULTS[p[0]]; });
+    state.custom = {};
+    state.tone = "auto";
+    state.card_opacity = 92;
+    state.bg_overlay_strength = 60;
+    renderColors(); renderSliders(); renderTones();
+    markDirty(); schedule();
+    show("已恢复默认，记得点保存");
+  });
+
+  // 深色主题跟随系统
+  if(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches){
+    document.body.classList.add("dark");
+  }
+
+  // ---------- 默认值 ----------
+  var DEFAULTS = {
+    "背景":"#EEF5FF","标题":"#0C1B33","副标题":"#54658A","区块":"#1E2F55",
+    "指令":"#2563EB","描述":"#5A6B85","强调":"#3B82F6","卡片":"#FFFFFF",
+    "边框":"#C9DCF7","页脚":"#8794B3"
+  };
+
+  // ---------- 启动 ----------
+  state.colors = {};
+  for(var k in DEFAULTS) state.colors[k] = DEFAULTS[k];
+  renderColors(); renderSliders(); renderTones();
+  drawPreview();
+
+  // 如果 URL 上带了 ?port=xxx&key=xxx 就自动填
+  var q = new URLSearchParams(location.search);
+  if(q.get("port")) PORT = parseInt(q.get("port"), 10) || PORT;
+  if(q.get("key")) KEY = q.get("key");
+
+  // 打开页面就拉一次插件里的真实样式（以前没有这一步，所以每次重开
+  // 都显示写死的默认色，看起来像「改了半天没变化」）。
+  if(base()){
+    loadFromServer(true);
+  }else{
+    status.textContent = "本地预览（未连接插件）";
+  }
+})();
+</script>
+</body>
+</html>

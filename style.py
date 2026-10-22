@@ -1,10 +1,20 @@
 import json
 import re
-import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from PIL import Image
+
 _HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+
+# 背景图拍平时衬在底下的颜色。为什么是白：用户传的图绝大多数是给浅色版面
+# 用的，白底最不容易把画面整体压暗；而且拍平后的图仍会被蒙版和卡片覆盖，
+# 这层底色只在透明区域露出。
+FLATTEN_BACKDROP = (255, 255, 255)
+
+# 拍平后的最大边长。原图动辄 4K，全尺寸存既费磁盘又拖慢每次渲染
+# （渲染时要缩放 + 求亮度）。900px 是图鉴图片的宽度，2 倍留出余量。
+MAX_FLATTEN_EDGE = 2048
 
 # 部位名 -> (默认值, 是否渐变双值)。
 # 默认浅色亮蓝风：近白底 + 鲜艳蓝点缀，简洁不花哨。
@@ -54,6 +64,62 @@ def parse_hex(value: str) -> Optional[Tuple[int, int, int, int]]:
     return (r, g, b, a)
 
 
+def flatten_to_opaque(src_path: Path, dst_path: Path) -> Optional[str]:
+    """把图片拍平为**不透明**后另存。
+
+    背景图一律不透明：QQ 里对带 alpha 的 PNG 渲染不可控（有的客户端把透明
+    显示成黑块、有的显示成灰棋盘），而图鉴背景本来就是要铺满整张图的，
+    透明区域没有任何意义。所以上传这一刻就把它拍平，之后所有渲染路径
+    拿到的都是普通 RGB 图，不需要再判断有没有 alpha。
+
+    拍平方式：透明区域衬白底，不透明区域原样保留。**不做任何抠图/去白**——
+    以前那套「自动去近白像素」会把白眼球、白色装饰一起抠掉，很怪。
+
+    Logo 不走这里：Logo 需要保留透明通道（它是贴在角落的小图，
+    透明才能和背景融合）。
+    """
+    try:
+        image = Image.open(src_path)
+    except Exception as exc:
+        return f"打不开这张图片：{exc}"
+
+    try:
+        if image.mode in ("RGBA", "LA", "PA"):
+            image = image.convert("RGBA")
+            backdrop = Image.new("RGB", image.size, FLATTEN_BACKDROP)
+            backdrop.paste(image, mask=image.split()[-1])
+            image = backdrop
+        elif image.mode == "P":
+            # 调色板模式可能带透明索引，先转 RGBA 再判
+            image = image.convert("RGBA")
+            backdrop = Image.new("RGB", image.size, FLATTEN_BACKDROP)
+            backdrop.paste(image, mask=image.split()[-1])
+            image = backdrop
+        elif image.mode != "RGB":
+            image = image.convert("RGB")
+
+        # 过大的图先缩小：磁盘和每次渲染都受益，而图鉴只有 900px 宽
+        width, height = image.size
+        longest = max(width, height)
+        if longest > MAX_FLATTEN_EDGE:
+            scale = MAX_FLATTEN_EDGE / longest
+            image = image.resize(
+                (max(1, int(width * scale)), max(1, int(height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+
+        # 存 PNG：无损，且文件体积比 BMP 小得多
+        image.save(dst_path, format="PNG", optimize=True)
+    except Exception as exc:
+        return f"处理图片失败：{exc}"
+    finally:
+        try:
+            image.close()
+        except Exception:
+            pass
+    return None
+
+
 class StyleStore:
     """管理帮助图的自定义样式：颜色、标题、背景图、Logo。
 
@@ -66,6 +132,13 @@ class StyleStore:
         self.colors: Dict[str, List[str]] = {}
         self.title_override: Optional[str] = None
         self.subtitle_override: Optional[str] = None
+        # 明暗基调：auto（跟背景图明暗走）/ light（强制浅色）/ dark（强制深色）。
+        # 以前只有 auto，而用户传一张深色背景图 + 低卡片不透明度时，
+        # 整张图就是「黑黑的一片」，文字还糊。现在可以强制锁在浅色。
+        self.tone: str = "auto"
+        # 背景图蒙版强度 0~100。只在有背景图时生效：
+        # light 下叠白、dark 下叠深，强度越高背景越淡、文字越清晰。
+        self.bg_overlay_strength: int = 60
         self._load()
 
     # -------------------- 持久化 --------------------
@@ -89,16 +162,58 @@ class StyleStore:
         self.subtitle_override = (
             str(subtitle) if isinstance(subtitle, str) and subtitle.strip() else None
         )
+        tone = str(raw.get("tone") or "").strip().lower()
+        if tone in ("auto", "light", "dark"):
+            self.tone = tone
+        try:
+            strength = int(raw.get("bg_overlay_strength", 60))
+        except (TypeError, ValueError):
+            strength = 60
+        self.bg_overlay_strength = max(0, min(100, strength))
 
     def _save(self) -> None:
         payload = {
             "colors": self.colors,
             "title": self.title_override,
             "subtitle": self.subtitle_override,
+            "tone": self.tone,
+            "bg_overlay_strength": self.bg_overlay_strength,
         }
         self._style_path().write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+
+    # -------------------- 明暗基调 --------------------
+    def set_tone(self, tone: Optional[str]) -> Optional[str]:
+        """设明暗基调。返回错误信息，None 表示成功。"""
+        cleaned = str(tone or "").strip().lower()
+        if not cleaned or cleaned in ("重置", "复位", "默认", "auto"):
+            self.tone = "auto"
+        elif cleaned in ("light", "浅色", "亮", "浅"):
+            self.tone = "light"
+        elif cleaned in ("dark", "深色", "暗", "深"):
+            self.tone = "dark"
+        else:
+            return "基调只支持 auto（跟随背景）/ light（强制浅色）/ dark（强制深色）"
+        self._save()
+        return None
+
+    def set_bg_overlay_strength(self, value) -> Optional[str]:
+        """设背景图蒙版强度 0~100。"""
+        try:
+            strength = int(value)
+        except (TypeError, ValueError):
+            return "蒙版强度要填 0~100 的整数"
+        self.bg_overlay_strength = max(0, min(100, strength))
+        self._save()
+        return None
+
+    def tone_label(self) -> str:
+        return {
+            "auto": "跟随背景明暗",
+            "light": "强制浅色",
+            "dark": "强制深色",
+        }.get(self.tone, self.tone)
 
     # -------------------- 颜色 --------------------
     def get_color(self, key: str) -> Tuple[int, int, int, int]:
@@ -153,6 +268,19 @@ class StyleStore:
                 lines.append(f"{key}：{' → '.join(defaults)}（默认）")
         return "\n".join(lines)
 
+    def color_summary_line(self, key: str) -> str:
+        """单个部位的当前色值，一行。
+
+        helpA~helpJ 那十条指令用：用户问「现在是啥」时直接答一个值，
+        不用把 10 个部位全列一遍——那条路有 /图鉴预览。
+        """
+        if key not in COLOR_KEYS:
+            return "（没有这个部位）"
+        values = self.colors.get(key)
+        if values:
+            return " → ".join(values)
+        return " → ".join(COLOR_KEYS[key][0]) + "（默认）"
+
     # -------------------- 标题 / 简介 --------------------
     def effective_title(self, config_default: str) -> str:
         return self.title_override or config_default
@@ -172,12 +300,27 @@ class StyleStore:
 
     # -------------------- 背景图 / Logo --------------------
     def _store_image(self, src: str, filename: str) -> Optional[str]:
+        """存图片。**不校验后缀**：拍平时会重新用 PIL 打开并识别真实格式。
+
+        以前这里按后缀白名单校验（png/jpg/webp/gif/bmp），于是
+        「没有后缀的图片链接」直接被拒——而下载下来的临时文件本来就会
+        按 Content-Type 或魔数补上后缀，真正传不上来的多半是内容不是图。
+        那种情况由 flatten_to_opaque 打开失败时报出来，信息更准。
+        """
         src_path = Path(src)
-        ext = src_path.suffix.lower()
-        if ext not in VALID_EXTENSIONS:
-            return f"不支持的图片格式 {ext or '（无后缀）'}，请用 png/jpg/webp"
+        if not src_path.is_file():
+            return "找不到这张图片"
         try:
-            shutil.copyfile(src_path, self.data_dir / filename)
+            # 先拍平到临时文件，成功再替换——拍扁一半失败不会留下半个文件
+            tmp_path = self.data_dir / (filename + ".part")
+            error = flatten_to_opaque(src_path, tmp_path)
+            if error:
+                tmp_path.unlink(missing_ok=True)
+                return error
+            if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+                tmp_path.unlink(missing_ok=True)
+                return "处理后图片是空的"
+            tmp_path.replace(self.data_dir / filename)
         except Exception as exc:
             return f"保存图片失败：{exc}"
         return None
@@ -221,7 +364,33 @@ class StyleStore:
             path.unlink(missing_ok=True)
 
     def set_logo(self, src: str) -> Optional[str]:
-        return self._store_image(src, LOGO_FILE)
+        """存 Logo。**保留透明通道**——和背景图相反。
+
+        Logo 是贴在右上角的小图，透明底才能和背景融合；把它拍平会在
+        浅色背景上留一块白底方块。所以 Logo 只做缩放、不拍平、不抠图。
+        """
+        src_path = Path(src)
+        if not src_path.is_file():
+            return "找不到这张图片"
+        try:
+            image = Image.open(src_path)
+            if image.mode not in ("RGBA", "LA", "PA", "P"):
+                image = image.convert("RGBA")
+            else:
+                image = image.convert("RGBA")
+            # 过大的 Logo 缩到 512px 高以内：网页要内嵌成 data URI，
+            # 一张 2MB 原图会把整页拖慢
+            width, height = image.size
+            if height > 512:
+                scale = 512 / height
+                image = image.resize(
+                    (max(1, int(width * scale)), 512), Image.Resampling.LANCZOS
+                )
+            image.save(self.data_dir / LOGO_FILE, format="PNG", optimize=True)
+            image.close()
+        except Exception as exc:
+            return f"处理 Logo 失败：{exc}"
+        return None
 
     def logo_path(self) -> Optional[Path]:
         path = self.data_dir / LOGO_FILE
@@ -234,6 +403,8 @@ class StyleStore:
         self.colors.clear()
         self.title_override = None
         self.subtitle_override = None
+        self.tone = "auto"
+        self.bg_overlay_strength = 60
         self._save()
         self.clear_all_backgrounds()
         self.clear_logo()

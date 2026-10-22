@@ -1,137 +1,140 @@
 {
-    "title_help": {
-        "description": "图鉴标题",
-        "hint": "显示在帮助图顶部的大标题，也可用指令 /图鉴标题 临时修改",
-        "type": "string",
-        "default": "指令图鉴"
-    },
-    "title_desc": {
-        "description": "图鉴简介",
-        "hint": "标题下面那行小字，也可用指令 /图鉴简介 临时修改",
-        "type": "string",
-        "default": "这里收录了我会的所有指令"
-    },
-    "show_builtin_cmds": {
-        "description": "显示 AstrBot 内置指令",
-        "hint": "关闭后帮助图里不再列出 AstrBot 原生自带指令",
-        "type": "bool",
-        "default": true
-    },
-    "show_all_cmds": {
-        "description": "显示管理员指令（只管图片）",
-        "hint": "网页是对公网开放的，管理员指令永远不会出现在网页上，这个开关管不到",
-        "type": "bool",
-        "default": false
-    },
-    "card_opacity": {
-        "description": "卡片不透明度",
-        "hint": "20～100，数值越低卡片越透明、背景（渐变或背景图）越明显；觉得文字看不清就调高，默认 80",
-        "type": "int",
-        "default": 80
-    },
-    "grid_columns": {
-        "description": "每行指令数",
-        "hint": "指令卡片的分栏数量，1～4 栏；栏数越多图片越短，默认 3",
-        "type": "int",
-        "default": 3
-    },
-    "custom_cmds": {
-        "description": "自定义额外指令",
-        "hint": "正则或监听器形成的指令收集不到，可在这里补充，格式为「命令:描述」。这条列表会同时出现在图片和网页上。",
-        "type": "list",
-        "default": []
-    },
-    "plugin_display_names": {
-        "description": "插件显示名称",
-        "hint": "部分插件没有外显名称时用这里的中文名，格式为「插件名:显示名称」。图鉴里一个插件就是一个分区，这里决定它叫什么",
-        "type": "list",
-        "default": [
-            "builtin_commands:内置指令",
-            "help_dex:指令图鉴（本插件）"
-        ]
-    },
-    "plugin_blacklist": {
-        "description": "插件黑名单",
-        "hint": "填插件名（区分大小写），黑名单里的插件不出现在图鉴里。发 /图鉴预览 能看到现在到底哪些被挡住了",
-        "type": "list",
-        "default": []
-    },
-    "page_enabled": {
-        "description": "启用欢迎页服务",
-        "hint": "关掉就只发图鉴图片，不开网页",
-        "type": "bool",
-        "default": true
-    },
-    "page_port": {
-        "description": "欢迎页本地端口",
-        "hint": "不用改。默认 41783，被占会自动往后找",
-        "type": "int",
-        "default": 41783
-    },
-    "public_base_url": {
-        "description": "对外访问地址",
-        "hint": "这一栏你不用管——配好 cpolar 令牌后启动会自动拉起隧道并填好，进群时链接就是现成的。\n手动填的格式长这样（下面是示例，照格式换掉内容）：\nhttps://abc-def.r1.cpolar.cn\n或你自己的反代地址（插件不会动非 cpolar 地址）\n别填 127.0.0.1 或内网地址，那样只有服务器自己能开。",
-        "type": "string",
-        "default": ""
-    },
-    "page_access_key": {
-        "description": "网页访问密钥",
-        "hint": "URL 路径本身就是这个值，留空会自动生成 32 位随机串。链接一旦泄露，发 /图鉴链接 换 就能立刻让旧地址失效",
-        "type": "string",
-        "default": ""
-    },
-    "welcome_enabled": {
-        "description": "进群引导",
-        "hint": "机器人自己进群时，自动发一条带链接的文本",
-        "type": "bool",
-        "default": true
-    },
-    "welcome_text": {
-        "description": "进群引导语",
-        "hint": "{link} 会替换成网页地址。默认不表明是机器人",
-        "type": "string",
-        "default": "我到了，这页写着我都能做什么：\n{link}"
-    },
-    "welcome_quiet_seconds": {
-        "description": "静默秒数",
-        "hint": "进群后这段时间不自动回话（防一群机器人抢话）。\n注意：只压制自动回复，指令一直能用。0 = 关掉",
-        "type": "int",
-        "default": 60
-    },
-    "welcome_detect": {
-        "description": "进群判定方式",
-        "hint": "仅进群通知＝只认官方通知（最准）；\n通知 + 群列表＝两个都用（更不容易漏）；\n仅陌生群＝只认没见过的群；关掉＝不触发",
-        "type": "string",
-        "default": "notice"
-    },
-    "page_rules": {
-        "description": "网页顶部使用规则",
-        "hint": "显示在网页最顶部，每行一条。也可用指令 /图鉴规则 修改",
-        "type": "list",
-        "default": []
-    },
-    "group_page_overrides": {
-        "description": "按群定制页面",
-        "hint": "一行一条：群号|标题|简介|规则1;规则2;规则3。留空那项不覆盖。发 /图鉴页面 <群号> 看效果",
-        "type": "list",
-        "default": []
-    },
-    "tunnel_autostart": {
-        "description": "启动时自动拉隧道",
-        "hint": "容器重启时自动把 cpolar 隧道拉起来（前提是已经配过令牌：/图鉴隧道 令牌 <token>）。\n关掉后每次重启都得手动发 /图鉴隧道 开",
-        "type": "bool",
-        "default": true
-    },
-    "quiet_enabled": {
-        "description": "启用静默",
-        "hint": "关掉后进群也会正常回话。和「进群引导」是两个独立开关",
-        "type": "bool",
-        "default": true
-    },
-    "group_poll": {
-        "description": "群列表轮询",
-        "hint": "每 8 秒看一次我在哪些群，用来补上「收不到进群通知」的情况。\n关掉就只靠通知，可能漏发",
-        "type": "bool",
-        "default": true
+  "title_help": {
+    "description": "图鉴标题",
+    "hint": "显示在帮助图顶部的大标题，也可用指令 /图鉴标题 临时修改。\n\n🎨 调颜色：AstrBot 面板左下「扩展功能」→「图鉴外观」；\n也可以在「插件 → help_dex 详情 → 插件处理器 → 页面」里点「图鉴外观」。\n页面里 10 个部位都是取色器，右边实时预览，不用密钥。\n本页里「图鉴整体基调」「背景图蒙版强度」两项也能直接改。",
+    "type": "string",
+    "default": "指令图鉴"
+  },
+  "title_desc": {
+    "description": "图鉴简介",
+    "hint": "标题下面那行小字，也可用指令 /图鉴简介 临时修改",
+    "type": "string",
+    "default": "这里收录了我会的所有指令"
+  },
+  "show_builtin_cmds": {
+    "description": "显示 AstrBot 内置指令",
+    "hint": "关闭后帮助图里不再列出 AstrBot 原生自带指令",
+    "type": "bool",
+    "default": true
+  },
+  "show_all_cmds": {
+    "description": "显示管理员指令（只管图片）",
+    "hint": "网页是对公网开放的，管理员指令永远不会出现在网页上，这个开关管不到",
+    "type": "bool",
+    "default": false
+  },
+  "card_opacity": {
+    "description": "卡片不透明度",
+    "hint": "20～100，数值越低卡片越透明、背景（渐变或背景图）越明显；觉得文字看不清就调高，默认 92。外观面板里也能改，改完有预览",
+    "type": "int",
+    "default": 92,
+    "minimum": 20,
+    "maximum": 100,
+    "slider": {
+      "min": 20,
+      "max": 100,
+      "step": 1
     }
+  },
+  "grid_columns": {
+    "description": "每行指令数",
+    "hint": "指令卡片的分栏数量，1～4 栏；栏数越多图片越短，默认 3",
+    "type": "int",
+    "default": 3,
+    "minimum": 1,
+    "maximum": 4,
+    "slider": {
+      "min": 1,
+      "max": 4,
+      "step": 1
+    }
+  },
+  "custom_cmds": {
+    "description": "自定义额外指令",
+    "hint": "正则或监听器形成的指令收集不到，可在这里补充，格式为「命令:描述」。这条列表会同时出现在图片和网页上。",
+    "type": "list",
+    "default": []
+  },
+  "plugin_display_names": {
+    "description": "插件显示名称",
+    "hint": "部分插件没有外显名称时用这里的中文名，格式为「插件名:显示名称」。图鉴里一个插件就是一个分区，这里决定它叫什么",
+    "type": "list",
+    "default": [
+      "builtin_commands:内置指令",
+      "help_dex:指令图鉴（本插件）"
+    ]
+  },
+  "plugin_blacklist": {
+    "description": "插件黑名单",
+    "hint": "填插件名（区分大小写），黑名单里的插件不出现在图鉴里。发 /图鉴预览 能看到现在到底哪些被挡住了",
+    "type": "list",
+    "default": []
+  },
+  "page_enabled": {
+    "description": "启用欢迎页服务",
+    "hint": "关掉就只发图鉴图片，不开网页。\n开着就是全自动：本地端口自己找、密钥自己生成、公网隧道自己拉，不用填任何东西",
+    "type": "bool",
+    "default": true
+  },
+  "welcome_enabled": {
+    "description": "进群引导",
+    "hint": "机器人自己进群时，自动发一条带链接的文本",
+    "type": "bool",
+    "default": true
+  },
+  "welcome_text": {
+    "description": "进群引导语",
+    "hint": "{link} 会替换成网页地址。默认不表明是机器人",
+    "type": "string",
+    "default": "我到了，这页写着我都能做什么：\n{link}"
+  },
+  "welcome_quiet_seconds": {
+    "description": "静默秒数",
+    "hint": "进群后这段时间不自动回话（防一群机器人抢话）。填 0 = 关掉静默。\n注意：只压制自动回复，指令一直能用",
+    "type": "int",
+    "default": 60,
+    "minimum": 0,
+    "maximum": 600,
+    "slider": {
+      "min": 0,
+      "max": 600,
+      "step": 10
+    }
+  },
+  "page_rules": {
+    "description": "网页顶部使用规则",
+    "hint": "显示在网页最顶部，每行一条。也可用指令 /图鉴规则 修改",
+    "type": "list",
+    "default": []
+  },
+  "group_page_overrides": {
+    "description": "按群定制页面",
+    "hint": "一行一条：群号|标题|简介|规则1;规则2;规则3。留空那项不覆盖。发 /图鉴页面 <群号> 看效果",
+    "type": "list",
+    "default": []
+  },
+  "image_tone": {
+    "description": "图鉴整体基调",
+    "hint": "auto＝跟着背景图明暗自动适配（默认）；\nlight＝强制浅色（背景图再暗也是亮版面，解决「黑黑的一片」）；\ndark＝强制深色。\n外观面板里也能切，切完有预览",
+    "type": "string",
+    "default": "auto",
+    "options": [
+      "auto",
+      "light",
+      "dark"
+    ]
+  },
+  "bg_overlay_strength": {
+    "description": "背景图蒙版强度",
+    "hint": "0～100，只在设了背景图时起作用：数值越高背景越淡、文字越清晰。\n设 0 就是完全露出背景图。默认 60",
+    "type": "int",
+    "default": 60,
+    "minimum": 0,
+    "maximum": 100,
+    "slider": {
+      "min": 0,
+      "max": 100,
+      "step": 1
+    }
+  }
 }

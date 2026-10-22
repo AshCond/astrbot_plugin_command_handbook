@@ -1,0 +1,11 @@
+{
+  "metadata": {
+    "display_name": "help_dex（指令图鉴）"
+  },
+  "views": {
+    "appearance": {
+      "title": "图鉴外观",
+      "description": "调配色、明暗、层次，右边实时预览"
+    }
+  }
+}

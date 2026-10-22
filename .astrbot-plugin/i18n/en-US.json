@@ -1,0 +1,11 @@
+{
+  "metadata": {
+    "display_name": "help_dex (Command Dex)"
+  },
+  "views": {
+    "appearance": {
+      "title": "Appearance",
+      "description": "Colors, tone and layering with live preview"
+    }
+  }
+}

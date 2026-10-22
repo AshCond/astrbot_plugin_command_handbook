@@ -29,9 +29,9 @@ CELL_PAD_Y = 10
 CELL_CMD_DESC_GAP = 6
 CELL_RADIUS = 10
 
-FOOTER_HEIGHT = 52
+# 页脚高度要装下两行：一行版本署名、一行配色面板入口提示。
+FOOTER_HEIGHT = 74
 
-BG_IMAGE_OVERLAY_ALPHA = 40
 GRID_STEP = 64
 GRID_COLOR = (110, 150, 200, 7)
 
@@ -247,6 +247,8 @@ class HelpImageRenderer:
         bg_path = self.style.background_path(self.bot_id)
         if bg_path:
             try:
+                # 背景图上传时已经拍平为不透明（见 style.flatten_to_opaque），
+                # 所以这里 convert("RGB") 一定成功，不需要处理 alpha。
                 bg = Image.open(bg_path).convert("RGB")
                 ow, oh = bg.size
                 scale = max(WIDTH / ow, height / oh)
@@ -255,14 +257,26 @@ class HelpImageRenderer:
                 left = (new_w - WIDTH) // 2
                 top = (new_h - height) // 2
                 canvas = bg.crop((left, top, left + WIDTH, top + height)).convert("RGBA")
-                # 蒙版颜色跟着**背景图自己的明暗**走（不是主题色的）：
-                # 亮图叠白、暗图叠深，这样卡片和白字都不会与背景打架。
+                # 蒙版：强度与颜色由「基调」决定，不再只看背景自己的明暗。
+                #  - auto：跟着背景图明暗走（亮图叠白、暗图叠深）
+                #  - light：恒定叠白，强度用 bg_overlay_strength——用户传一张
+                #    深色背景图时也能锁在浅色版面上，不会整张图黑乎乎
+                #  - dark：恒定叠深
                 luma = self._image_luminance(canvas)
-                overlay_color = (255, 255, 255) if luma >= 128 else (10, 16, 28)
-                overlay = Image.new(
-                    "RGBA", canvas.size, overlay_color + (BG_IMAGE_OVERLAY_ALPHA,)
-                )
-                return Image.alpha_composite(canvas, overlay)
+                tone = getattr(self.style, "tone", "auto") or "auto"
+                if tone == "light":
+                    overlay_color, base_alpha = (255, 255, 255), self._overlay_alpha()
+                elif tone == "dark":
+                    overlay_color, base_alpha = (10, 16, 28), self._overlay_alpha()
+                else:
+                    overlay_color = (255, 255, 255) if luma >= 128 else (10, 16, 28)
+                    base_alpha = self._overlay_alpha()
+                if base_alpha > 0:
+                    overlay = Image.new(
+                        "RGBA", canvas.size, overlay_color + (base_alpha,)
+                    )
+                    return Image.alpha_composite(canvas, overlay)
+                return canvas
             except Exception:
                 pass
         canvas = Image.new("RGBA", (WIDTH, height))
@@ -281,6 +295,19 @@ class HelpImageRenderer:
         canvas.alpha_composite(grid)
         return canvas
 
+    def _overlay_alpha(self) -> int:
+        """背景图蒙版的不透明度（0~255）。
+
+        配置项 bg_overlay_strength 是 0~100 的百分比，直接线性映射。
+        默认 60——足以压住花哨的背景图让文字可读，又不至于把图完全糊掉。
+        设成 0 就是「完全不加蒙版」，背景图原样透出。
+        """
+        try:
+            strength = int(getattr(self.style, "bg_overlay_strength", 60))
+        except (TypeError, ValueError):
+            strength = 60
+        return max(0, min(100, strength)) * 255 // 100
+
     @staticmethod
     def _image_luminance(img: Image.Image) -> float:
         """缩到 1x1 求平均亮度——重采样会做好加权平均，比逐像素快得多。"""
@@ -298,7 +325,15 @@ class HelpImageRenderer:
 
         采样的位置避开卡片区域，只取顶部标题带：那里背景**没有**卡片遮挡，
         看到的才是真正的背景色。
+
+        `tone` 为 light/dark 时直接按设定走，不再采样——「强制浅色」的意义
+        就是用户传了深色图也要浅色版面，此时再按图采样就自相矛盾了。
         """
+        tone = getattr(self.style, "tone", "auto") or "auto"
+        if tone == "light":
+            return False
+        if tone == "dark":
+            return True
         if not self.style.background_path(self.bot_id):
             # 无背景图时看渐变底色
             start, _ = self.style.get_gradient()
@@ -522,6 +557,15 @@ class HelpImageRenderer:
             font=self.font_footer,
             fill=footer_color,
         )
+
+        # 页脚下面再补一行入口提示。为什么画在图里：颜色面板藏得深，
+        # 而这张图是用户唯一一定会看到的东西——在这儿写一句，
+        # 比在配置项描述里写十句都管用。
+        hint = "调色面板地址：发 /图鉴链接，打开里面那行 /panel"
+        hw = self._text_size(hint, self.font_footer)[0]
+        hx = (WIDTH - hw) // 2
+        hy = fy + self._text_size(footer_text, self.font_footer)[1] + 10
+        draw.text((hx, hy), hint, font=self.font_footer, fill=footer_color)
 
         with io.BytesIO() as output:
             img.convert("RGB").save(output, format="PNG", optimize=True)

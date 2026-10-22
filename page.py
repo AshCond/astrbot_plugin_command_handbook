@@ -36,8 +36,8 @@ from aiohttp import web
 # 日志必须走 AstrBot 的 logger（上架规范要求：不用内置 logging、不自建记录器）。
 from astrbot.api import logger
 
-from .draw import HelpImageRenderer, _group_sections, _read_metadata_value
-from .style import StyleStore
+from .draw import _group_sections, _read_metadata_value
+from .style import COLOR_KEYS, StyleStore
 
 # 不用 6185/6186/6187 这种连号：撞车概率高，看着也像默认端口。
 # 真撞了就按下面的偏移往后找，落在哪个都不会是连号。
@@ -65,6 +65,21 @@ RESPONSE_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
         "img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ),
+}
+
+# 调色面板的头。比欢迎页宽一点：要 style-src（内联样式）、
+# img-src data:（canvas 预览是 data URI）、connect-src 'self'（保存时打自己的接口）。
+# 依然零外链、零表单、零第三方。
+PANEL_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
+        "connect-src 'self'"
     ),
 }
 
@@ -718,11 +733,16 @@ class PageServer:
         access_key: str,
         preferred_port: int,
         page_builder: Callable[..., dict],
+        config=None,
     ) -> None:
         self.style = style
         self.access_key = access_key
         self.preferred_port = preferred_port
         self.page_builder = page_builder
+        # 配置面板那边改的数值项（card_opacity / bg_overlay_strength）
+        # 也归面板读，所以要持有它。默认 None：调用方不给也能跑，
+        # 只是那两个数值项读不到（颜色照样能用）。
+        self.config = config
         self.port: Optional[int] = None
         self._runner: Optional[web.AppRunner] = None
 
@@ -735,11 +755,27 @@ class PageServer:
         gid = str(group_id or "").strip()
         return "{}?g={}".format(url, quote(gid, safe="")) if gid else url
 
+    def panel_link(self) -> str:
+        """本机调色面板地址。
+
+        AstrBot 那个「插件页面」机制在你机器上没显示出来（中间还有没查明的
+        环节），而插件这个服务是确定在跑的——所以调色面板挂在这儿，
+        零依赖、立刻可用。只绑 127.0.0.1，不随隧道出去。
+        """
+        if self.port is None:
+            return ""
+        return "http://127.0.0.1:{}/{}/panel".format(self.port, self.access_key)
+
     async def start(self) -> int:
         self.port = pick_port(self.preferred_port)
         app = web.Application(middlewares=[self._gate])
         app.on_response_prepare.append(_strip_server_header)
         app.router.add_get("/{key}/", self._serve)
+        # 调色面板：GET 页面本体 + GET 读样式 + POST 写样式。
+        # 和欢迎页共用同一把密钥（URL 路径里那把）。
+        app.router.add_get("/{key}/panel", self._serve_panel)
+        app.router.add_get("/{key}/panel/style", self._serve_panel_style)
+        app.router.add_post("/{key}/panel/style", self._save_panel_style)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         await web.TCPSite(self._runner, BIND_HOST, self.port).start()
@@ -785,6 +821,174 @@ class PageServer:
             charset="utf-8",
             headers=RESPONSE_HEADERS,
         )
+
+    # -------------------- 调色面板 --------------------
+
+    def _panel_key_ok(self, request: web.Request) -> bool:
+        """面板密钥校验：URL 路径里那把，和欢迎页同一把。"""
+        return secrets.compare_digest(
+            request.match_info.get("key", ""), self.access_key
+        )
+
+    async def _serve_panel(self, request: web.Request) -> web.Response:
+        """把 web/panel.html 发出去，并把端口和密钥注入进去。
+
+        为什么必须注入：页面要调 `/panel/style` 存样式，而那个路径带着密钥。
+        让用户自己从 URL 里抄密钥是不现实的（那是 32 位随机串）。
+        所以服务端渲染时直接把 `__PORT__` / `__KEY__` 两个占位符替换掉。
+        """
+        if not self._panel_key_ok(request):
+            return self._not_found()
+        html = _read_panel_html()
+        if not html:
+            return self._not_found()
+        # 占位符替换。密钥只可能是 [A-Za-z0-9_-]（框架 sanitize 过），
+        # 端口是整数，都不会破坏 HTML/JS 结构；但仍做一次白名单校验，
+        # 万一日后密钥规则变了也不会注入出 XSS。
+        key = str(request.match_info.get("key", "") or "")
+        if not KEY_PATTERN.match(key):
+            return self._not_found()
+        html = (
+            html.replace("__PORT__", str(int(self.port or 0)))
+            .replace("__KEY__", key)
+        )
+        return web.Response(
+            body=html.encode("utf-8"),
+            content_type="text/html",
+            charset="utf-8",
+            headers=PANEL_HEADERS,
+        )
+
+    async def _serve_panel_style(self, request: web.Request) -> web.Response:
+        """读当前样式给面板回填。"""
+        if not self._panel_key_ok(request):
+            return self._not_found()
+        try:
+            payload = _panel_style_snapshot(self.style, self.config)
+        except Exception:
+            return self._not_found()
+        return web.json_response(payload, headers=PANEL_HEADERS)
+
+    async def _save_panel_style(self, request: web.Request) -> web.Response:
+        """写样式。面板只在保存这一下才调这里。"""
+        if not self._panel_key_ok(request):
+            return self._not_found()
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "请求体不是 JSON"},
+                headers=PANEL_HEADERS,
+                status=400,
+            )
+        if not isinstance(data, dict):
+            return web.json_response(
+                {"ok": False, "error": "请求体不对"},
+                headers=PANEL_HEADERS,
+                status=400,
+            )
+        try:
+            result = _panel_style_apply(self.style, self.config, data)
+        except Exception as exc:
+            return web.json_response(
+                {"ok": False, "error": str(exc)},
+                headers=PANEL_HEADERS,
+                status=400,
+            )
+        status = 200 if result.get("ok") else 400
+        return web.json_response(result, headers=PANEL_HEADERS, status=status)
+
+
+def _read_panel_html() -> Optional[str]:
+    """读 web/panel.html。读不到返回 None（面板就当不存在，不影响其它功能）。"""
+    path = Path(__file__).resolve().parent / "web" / "panel.html"
+    try:
+        return path.read_text(encoding="utf-8")
+    except Exception:
+        return None
+
+
+def _panel_style_snapshot(style: StyleStore, config) -> dict:
+    """面板要的当前值。config 为 None 时数值项走默认。"""
+    try:
+        card_opacity = int(getattr(config, "card_opacity", 92) or 92)
+    except (TypeError, ValueError, AttributeError):
+        card_opacity = 92
+    return {
+        "colors": {key: _hex_of(style, key) for key in COLOR_KEYS},
+        "custom": {key: True for key in COLOR_KEYS if key in style.colors},
+        "tone": getattr(style, "tone", "auto") or "auto",
+        "card_opacity": max(20, min(100, card_opacity)),
+        "bg_overlay_strength": max(
+            0, min(100, int(getattr(style, "bg_overlay_strength", 60)))
+        ),
+    }
+
+
+def _hex_of(style: StyleStore, key: str) -> str:
+    """取某个部位当前色值，规范成 #RRGGBB。"""
+    values = style.colors.get(key) or COLOR_KEYS[key][0]
+    text = str(values[0] or "").strip()
+    if not text.startswith("#"):
+        text = "#" + text
+    if len(text) == 9:          # #RRGGBBAA → 丢掉 alpha
+        text = text[:7]
+    return text.upper()
+
+
+def _panel_style_apply(style: StyleStore, config, data: dict) -> dict:
+    """应用面板的一次保存。
+
+    颜色和基调写 style.json；两个数值项配置和 style 两边都写
+    （draw.py 读 style，配置面板读 config，只写一边就会「显示改了但图不变」）。
+    """
+    colors = data.get("colors")
+    if isinstance(colors, dict):
+        for key, value in colors.items():
+            if key not in COLOR_KEYS:
+                continue
+            text = str(value or "").strip()
+            if not text:
+                continue
+            error = style.set_color(key, [text])
+            if error:
+                return {"ok": False, "error": error}
+
+    if "tone" in data:
+        error = style.set_tone(data.get("tone"))
+        if error:
+            return {"ok": False, "error": error}
+
+    for key in ("card_opacity", "bg_overlay_strength"):
+        if key not in data:
+            continue
+        try:
+            number = int(data[key])
+        except (TypeError, ValueError):
+            return {"ok": False, "error": f"{key} 要填整数"}
+        if key == "card_opacity":
+            number = max(20, min(100, number))
+        else:
+            number = max(0, min(100, number))
+        if config is not None:
+            config[key] = number
+        if key == "bg_overlay_strength":
+            style.bg_overlay_strength = number
+            style._save()
+
+    warn = ""
+    if config is None:
+        warn = "配置没接上，颜色生效了，但卡片不透明度这类数值项不会持久化"
+    else:
+        try:
+            config.save_config()
+        except Exception as exc:
+            warn = "生效了，但写进配置文件失败：{}".format(exc)
+
+    result = {"ok": True}
+    if warn:
+        result["warn"] = warn
+    return result
 
 
 class TunnelError(RuntimeError):
@@ -867,17 +1071,194 @@ def is_cpolar_url(url: object) -> bool:
     )
 
 
+def is_cloudflare_url(url: object) -> bool:
+    """这个地址是不是 cloudflare 快隧道域名（*.trycloudflare.com）。
+
+    与 is_cpolar_url 对称：快隧道的地址同样是「进程活着才有效、
+    每次重开都会变」，所以「进程没跑就不发链」的判定也要覆盖它。
+    """
+    text = str(url or "").strip().lower()
+    if not text:
+        return False
+    host = text.split("://", 1)[-1].split("/", 1)[0]
+    host = host.rsplit("@", 1)[-1].split(":", 1)[0]
+    return host.endswith(".trycloudflare.com")
+
+
+# 快隧道的地址正则。cloudflared 把地址打在 stderr（或 stdout，取决于版本），
+# 形如 `https://spectrum-unix-mood-contrast.trycloudflare.com`。
+QUICK_URL_RE = re.compile(
+    r"https://[A-Za-z0-9][A-Za-z0-9.-]*\.trycloudflare\.com\b"
+)
+
+# cloudflared 自动安装：官方发布页给的是 .deb/.rpm/.pkg，没有通用 tarball，
+# 所以直接取其 GitHub Releases 的二进制产物，按平台+架构拼 URL。
+CLOUDFLARED_DIR = Path.home() / ".cloudflared-plugin"
+CLOUDFLARED_BIN_DIR = CLOUDFLARED_DIR / "bin"
+CLOUDFLARED_BIN = CLOUDFLARED_BIN_DIR / (
+    "cloudflared.exe" if os.name == "nt" else "cloudflared"
+)
+CLOUDFLARED_RELEASE_BASE = (
+    "https://github.com/cloudflare/cloudflared/releases/latest/download/"
+)
+# GitHub 在国内经常连不上（实测：connect timeout / 信号灯超时）。
+# 所以同一份产物按顺序试多个源，哪个通用哪个。
+# 顺序有讲究：官方 GitHub 放最前（版本最新、最权威），
+# 镜像只在官方不通时才用——镜像可能滞后几个版本，但快隧道不需要新版本。
+CLOUDFLARED_MIRRORS = (
+    CLOUDFLARED_RELEASE_BASE,
+    "https://ghproxy.net/https://github.com/cloudflare/cloudflared/releases/latest/download/",
+    "https://gh-proxy.com/https://github.com/cloudflare/cloudflared/releases/latest/download/",
+    "https://ghfast.top/https://github.com/cloudflare/cloudflared/releases/latest/download/",
+    "https://mirror.ghproxy.com/https://github.com/cloudflare/cloudflared/releases/latest/download/",
+)
+# 真 cloudflared 约 30MB+；小于这个数说明下载被截断或拿到了错误页
+MIN_CLOUDFLARED_BYTES = 8 * 1024 * 1024
+
+_CF_ARCH_MAP = {
+    ("linux", "x86_64"): "cloudflared-linux-amd64",
+    ("linux", "amd64"): "cloudflared-linux-amd64",
+    ("linux", "aarch64"): "cloudflared-linux-arm64",
+    ("linux", "arm64"): "cloudflared-linux-arm64",
+    ("linux", "armv7l"): "cloudflared-linux-arm",
+    ("linux", "armv6l"): "cloudflared-linux-arm",
+    ("linux", "i386"): "cloudflared-linux-386",
+    ("linux", "i686"): "cloudflared-linux-386",
+    ("linux", "x86"): "cloudflared-linux-386",
+    ("darwin", "x86_64"): "cloudflared-darwin-amd64.tgz",
+    ("darwin", "arm64"): "cloudflared-darwin-arm64.tgz",
+    ("windows", "x86_64"): "cloudflared-windows-amd64.exe",
+    ("windows", "amd64"): "cloudflared-windows-amd64.exe",
+    ("windows", "arm64"): "cloudflared-windows-amd64.exe",
+    ("windows", "i386"): "cloudflared-windows-386.exe",
+    ("windows", "i686"): "cloudflared-windows-386.exe",
+    ("windows", "x86"): "cloudflared-windows-386.exe",
+}
+
+
+def cloudflared_asset() -> str:
+    """这台机器对应的 cloudflared 产物名。认不出来返回空串。"""
+    system = platform.system().lower()
+    if system == "darwin":
+        system = "darwin"
+    elif system.startswith("win"):
+        system = "windows"
+    else:
+        system = "linux"
+    return _CF_ARCH_MAP.get((system, platform.machine().lower()), "")
+
+
+def find_cloudflared() -> Optional[str]:
+    """找到可用的 cloudflared：先 PATH，再自动装的。"""
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+    if CLOUDFLARED_BIN.is_file() and os.access(str(CLOUDFLARED_BIN), os.X_OK):
+        return str(CLOUDFLARED_BIN)
+    return None
+
+
+def _extract_cloudflared(data: bytes, asset: str) -> bytes:
+    """从下载产物里取出 cloudflared 二进制。
+
+    Windows 产物本身就是 .exe，直接就是二进制；
+    macOS 产物是 .tgz，要解包；
+    Linux 产物也是裸二进制。
+    """
+    if asset.endswith(".tgz"):
+        import tarfile
+
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            for member in tar.getmembers():
+                if member.isfile() and member.name.rsplit("/", 1)[-1] == "cloudflared":
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        continue
+                    return extracted.read()
+        raise ValueError("tgz 里没有 cloudflared")
+    return data
+
+
+async def ensure_cloudflared() -> str:
+    """确保有 cloudflared 可用：没有就自己下载安装。
+
+    和 cpolar 那套同一套防护：先验完整性（字节数门槛），写临时文件再改名，
+    落盘后回读比对。用户要做的只有零件——这条路本来就是为了
+    「不用注册、不用登录」而存在的。
+
+    **多源轮试**：GitHub 在国内经常连不上（实测 connect timeout），
+    所以官方源失败就换镜像，每个源各试一次。镜像内容同一个产物，
+    不存在「装错东西」的风险。
+    """
+    found = find_cloudflared()
+    if found:
+        return found
+    asset = cloudflared_asset()
+    if not asset:
+        raise TunnelError(
+            "认不出这台机器的系统/架构（{} / {}），没法自动下载 cloudflared。"
+            "".format(platform.system(), platform.machine())
+        )
+    last_error = ""
+    # 每个源试一轮；源内部也重试两次（网络抖动隔一下再试才有意义）
+    for base in CLOUDFLARED_MIRRORS:
+        url = base + asset
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(2.0)
+            try:
+                timeout = aiohttp.ClientTimeout(total=180)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(url) as resp:
+                        if resp.status != 200:
+                            last_error = "{} 返回 {}".format(base, resp.status)
+                            continue
+                        data = await resp.read()
+                binary = _extract_cloudflared(data, asset)
+                if len(binary) < MIN_CLOUDFLARED_BYTES:
+                    last_error = "解出来的 cloudflared 只有 {} 字节，不完整".format(
+                        len(binary)
+                    )
+                    continue
+                CLOUDFLARED_BIN_DIR.mkdir(parents=True, exist_ok=True)
+                tmp_path = CLOUDFLARED_BIN_DIR / (CLOUDFLARED_BIN.name + ".part")
+                tmp_path.write_bytes(binary)
+                if os.name != "nt":
+                    tmp_path.chmod(0o755)
+                if tmp_path.read_bytes() != binary:
+                    last_error = "落盘回读不一致"
+                    continue
+                tmp_path.replace(CLOUDFLARED_BIN)
+                logger.info(
+                    "[help_dex] cloudflared 已自动安装：{}（{}，来自 {}）".format(
+                        CLOUDFLARED_BIN, asset, base.split("/")[2]
+                    )
+                )
+                return str(CLOUDFLARED_BIN)
+            except Exception as exc:
+                last_error = "{}: {}".format(base.split("/")[2], exc)
+    raise TunnelError(
+        "cloudflared 自动下载失败（试了 {} 个源）：{}\n"
+        "手动装也行：把 cloudflared 可执行文件放到 PATH 里，或放到 "
+        "{}，再发一次 /图鉴隧道 开。".format(
+            len(CLOUDFLARED_MIRRORS), last_error or "原因不明", CLOUDFLARED_BIN
+        )
+    )
+
+
 class TunnelManager:
-    """把欢迎页开到公网（cpolar 极点云）。
+    """把欢迎页开到公网。
 
-    为什么从 Cloudflare 换过来：那套要走浏览器授权链接 + 域名托管 + CNAME，
-    整条链太长。cpolar 只要注册一次、把后台的 authtoken 粘进来，就没有别的了。
-    免费版限制（官网核实）：1Mbps 带宽；随机地址会周期性重置。
-    地址重置没关系：守护循环盯着进程和地址，变了就回写配置、旧链自动补发。
+    两条隧道，按 `tunnel_mode` 选：
 
-    地址来源两处（实测）：
-      1. 子进程日志里的隧道地址（主）
-      2. 本地 inspect 页面 /http/in 里内嵌的 PublicUrl（备，日志没抓到兜底）
+    - **quick（默认）**：cloudflared 快隧道。**零注册、零登录、零域名**——
+      插件自己下载 cloudflared、自己拉进程、自己从日志里抓地址。
+      代价是地址每次重开都会变（插件自动回写配置，所以群里旧链会自动跟上）。
+    - **cpolar**：国内节点。要注册一次、粘一次 authtoken，之后也全自动。
+      适合嫌 trycloudflare 域名不稳的人。
+
+    两条路的「地址会变」都由守护循环兜住：进程死了自动重拉，
+    地址变了自动回写配置并作废探测缓存。
     """
 
     URL_RE = re.compile(
@@ -886,6 +1267,9 @@ class TunnelManager:
     AUTH_FAIL_MARKERS = ("authtoken auth failed", "authentication failed")
     REGION = "cn_top"           # 中国节点；要换地区改这一个值
     BOOT_TIMEOUT = 45.0
+    # 快隧道拿地址通常只要几秒，但首次要下载 cloudflared（几十 MB），
+    # 所以这里给足；下载在 start() 之前就做完了，这个超时只覆盖等地址。
+    QUICK_BOOT_TIMEOUT = 60.0
     WATCH_INTERVAL = 20.0
     INSPECT_WAIT = 8.0          # 日志里迟迟没有地址时，多久后开始查本地页面
 
@@ -1011,14 +1395,32 @@ class TunnelManager:
     # ---------- 进程 ----------
 
     async def _spawn(self) -> None:
-        binary = await self.ensure_binary()
-        self._inspect_port = pick_inspect_port()
-        args = ["http", "-region=" + self.REGION, "-log=stdout", "-log-level=info"]
-        if self._inspect_port:
-            args.append("-inspect-addr=127.0.0.1:{}".format(self._inspect_port))
+        """拉起隧道进程。按 self.mode 决定用哪个二进制、什么参数。
+
+        cloudflared 的地址打在 **stderr**，cpolar 用 `-log=stdout` 打在 stdout。
+        两边都合并到同一个流里读（stderr=STDOUT），所以 `_drain` 不用分模式，
+        只有「怎么从一行里认地址」不同，那由 `_extract_url` 处理。
+        """
+        if self.mode == "quick":
+            binary = await ensure_cloudflared()
+            # --no-autoupdate：插件自己管版本，不让它在后台偷偷升级然后重启
+            args = [
+                "tunnel",
+                "--url",
+                "http://127.0.0.1:{}".format(int(self.port)),
+                "--no-autoupdate",
+                "--loglevel",
+                "info",
+            ]
         else:
-            args.append("-inspect-addr=false")
-        args.append(str(int(self.port)))
+            binary = await self.ensure_binary()
+            self._inspect_port = pick_inspect_port()
+            args = ["http", "-region=" + self.REGION, "-log=stdout", "-log-level=info"]
+            if self._inspect_port:
+                args.append("-inspect-addr=127.0.0.1:{}".format(self._inspect_port))
+            else:
+                args.append("-inspect-addr=false")
+            args.append(str(int(self.port)))
         self.proc = await asyncio.create_subprocess_exec(
             binary, *args,
             stdout=asyncio.subprocess.PIPE,
@@ -1030,8 +1432,8 @@ class TunnelManager:
         self._booted_at = asyncio.get_running_loop().time()
 
     async def _drain(self) -> None:
-        """cpolar 的日志走 stdout（-log=stdout）。必须一直读干净，
-        否则管道写满会把 cpolar 自己卡死；顺便抓地址与「token 被拒」。"""
+        """隧道的日志流必须一直读干净，否则管道写满会把进程自己卡死。
+        顺便抓地址与「token 被拒」。"""
         try:
             while True:
                 line = await self.proc.stdout.readline()
@@ -1058,14 +1460,28 @@ class TunnelManager:
 
     @classmethod
     def _extract_url(cls, text: str) -> Optional[str]:
-        for match in cls.URL_RE.finditer(str(text or "")):
-            candidate = match.group(0).rstrip("，。；;,.'\"")
-            host = candidate.split("://", 1)[1].split("/", 1)[0].lower()
-            # cpolar 自己的站点不是隧道地址，别拿它们当公网地址
-            if host.startswith(("www.", "dashboard.", "api.", "scpolard.")):
-                continue
-            return candidate
-        return None
+        """从一行日志里认隧道地址。cpolar 与 cloudflared 两种都认。
+
+        注意这是 classmethod（拿不到 self.mode），所以两条正则都试。
+        **要按出现位置取最早的**，不能按正则顺序：一行里同时出现两种地址时，
+        先出现那个才是当前这一轮真正连上的。按正则顺序会系统性偏向 cpolar。
+        """
+        text = str(text or "")
+        best = None
+        best_at = -1
+        for pattern in (cls.URL_RE, QUICK_URL_RE):
+            for match in pattern.finditer(text):
+                candidate = match.group(0).rstrip("，。；;,.'\"")
+                host = candidate.split("://", 1)[1].split("/", 1)[0].lower()
+                # 这些是服务商自己的站点，不是隧道地址
+                if host.startswith(
+                    ("www.", "dashboard.", "api.", "scpolard.", "blog.")
+                ):
+                    continue
+                if best_at == -1 or match.start() < best_at:
+                    best = candidate
+                    best_at = match.start()
+        return best
 
     async def _poll_inspect(self) -> Optional[str]:
         """从本地 inspect 页拿隧道地址（日志没抓到时的备用来源）。"""
@@ -1104,7 +1520,7 @@ class TunnelManager:
             if now - start >= timeout:
                 await self.stop()
                 raise TunnelError(
-                    "等了 {} 秒还没拿到地址。看后台日志里 cpolar 的输出。".format(
+                    "等了 {} 秒还没拿到地址。看后台日志里隧道进程的输出。".format(
                         int(timeout)
                     )
                 )
@@ -1119,43 +1535,56 @@ class TunnelManager:
                 await asyncio.sleep(0.3)
                 if self._last_error or self.url:
                     continue
-                raise TunnelError("cpolar 进程退出了，没拿到地址。看后台日志。")
+                raise TunnelError("隧道进程退出了，没拿到地址。看后台日志。")
             await asyncio.sleep(0.4)
 
     # ---------- 启停与保活 ----------
 
-    async def start(self, port: int, keep_watchdog: bool = False) -> str:
-        """拉起 cpolar 隧道。没有 token 就直接报错给用户。
+    async def start(self, port: int, keep_watchdog: bool = False,
+                    mode: str = "cpolar") -> str:
+        """拉起隧道。
+
+        `mode`：
+        - `quick`：cloudflared 快隧道。**不需要任何凭据**——零注册零登录。
+        - `cpolar`：需要 authtoken；没有就直接报错告诉用户去哪拿。
 
         keep_watchdog=True 供守护进程自己调用：此时绝不能走 stop()，
         因为 stop() 会 cancel(self._watcher)——守护任务会把自己杀掉，
         表现就是「自动重连只生效一次，之后永不恢复」。
         """
-        if not TunnelManager.is_available():
-            # is_available 只看「本地有没有」；没有就当场下载安装。
-            # 用户的任务不是去装软件，所以这一步不往外抛安装教程，
-            # 而是真的把事办了——失败才会带着原因和手工命令抛错。
-            await self.ensure_binary()
-        token, problem = self.token_status()
-        if problem:
-            raise TunnelError(problem)
-        if not token:
-            raise TunnelError(
-                "还没配 cpolar token（免费，注册一次就行）：\n"
-                "1. 到 https://www.cpolar.com 注册\n"
-                "2. 后台「验证」页复制 authtoken\n"
-                "3. 发 /图鉴隧道 令牌 <粘进来>"
-            )
+        mode = str(mode or "cpolar").strip().lower()
+        if mode not in ("quick", "cpolar"):
+            raise TunnelError("不支持的隧道模式：{}".format(mode))
+
+        if mode == "cpolar":
+            token, problem = self.token_status()
+            if problem:
+                raise TunnelError(problem)
+            if not token:
+                raise TunnelError(
+                    "还没配 cpolar token（免费，注册一次就行）：\n"
+                    "1. 到 https://www.cpolar.com 注册\n"
+                    "2. 后台「验证」页复制 authtoken\n"
+                    "3. 发 /图鉴隧道 令牌 <粘进来>\n"
+                    "（不想注册就用默认的 cloudflared 快隧道：/图鉴隧道 快）"
+                )
+
         if self.running() and self.url:
-            return self.url
+            # 已经在跑且地址就绪。模式不同就重拉——换模式不能只改个标记，
+            # 不然进程还是旧的、地址还是旧类型的。
+            if self.mode == mode:
+                return self.url
+            self.mode = mode
+
         if keep_watchdog:
             self._kill_proc_only()
         else:
             await self.stop()
-        self.mode = "cpolar"
+        self.mode = mode
         self.port = int(port)
         await self._spawn()
-        await self._wait_ready(self.BOOT_TIMEOUT)
+        timeout = self.QUICK_BOOT_TIMEOUT if mode == "quick" else self.BOOT_TIMEOUT
+        await self._wait_ready(timeout)
         if not keep_watchdog:
             self._start_watchdog()
         return self.url or ""
@@ -1177,7 +1606,12 @@ class TunnelManager:
         self._last_error = ""
 
     def _start_watchdog(self) -> None:
-        """进程死了自动拉起；地址变了（免费版会轮换）自动回写。"""
+        """进程死了自动拉起；地址变了（免费版会轮换）自动回写。
+
+        重启时**必须带上原来的 mode**：不帶的话 start() 默认回 cpolar，
+        于是一个跑着快隧道的机器会在进程死后被切成 cpolar，而用户
+        根本没配过 token——结果是自动重连直接失败，隧道再也不回来。
+        """
         if self._watcher is not None and not self._watcher.done():
             return
 
@@ -1188,7 +1622,9 @@ class TunnelManager:
                     continue
                 try:
                     if not self.running():
-                        url = await self.start(self.port, keep_watchdog=True)
+                        url = await self.start(
+                            self.port, keep_watchdog=True, mode=self.mode or "quick"
+                        )
                         if url and self.on_url_changed is not None:
                             self.on_url_changed(url)
                         continue

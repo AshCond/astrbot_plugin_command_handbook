@@ -13,7 +13,6 @@ from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.event.filter import (
     CustomFilter,
     EventMessageType,
-    event_message_type,
 )
 from astrbot.api.star import Context, Star, register
 from astrbot.api import logger
@@ -27,10 +26,16 @@ from astrbot.core.star.filter.permission import PermissionType, PermissionTypeFi
 from astrbot.core.star.star_handler import star_handlers_registry, StarHandlerMetadata
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from .draw import render_help_image
+from .draw import render_help_image, _read_metadata_value
+from .dexview import DexViewApi
+from .identity import (
+    BotIdentity,
+    is_fallback_key,
+    platform_id_of,
+    sanitize_identity,
+)
 from .page import (
     DEFAULT_PORT,
-    INSTALL_HINT,
     LOOPBACK_HINT,
     PageServer,
     TunnelError,
@@ -38,13 +43,14 @@ from .page import (
     build_page_payload,
     classify_base_url,
     describe_override,
+    find_cloudflared,
     generate_access_key,
+    is_cloudflare_url,
     is_cpolar_url,
     parse_group_override,
     sanitize_access_key,
 )
 from .style import COLOR_KEYS, StyleStore, background_file_name
-
 PLUGIN_NAME = "help_dex"
 
 # 这两个是框架本体与内置提醒，不该被当成「插件的指令」列出来。
@@ -73,8 +79,15 @@ _DETECT_LABELS = {"notice": "仅进群通知", "both": "通知 + 群列表",
 DEFAULT_WELCOME_TEXT = "我到了，这页写着我都能做什么：\n{link}"
 
 # 探测对外地址：太短会误判成不通，太长会把入群卡住
-PROBE_TIMEOUT = 3.5
+PROBE_TIMEOUT = 8.0
 PROBE_TTL = 300.0
+# 快隧道每次重连都换域名，trycloudflare 的 DNS 传播要几秒到几十秒。
+# 只探一次必然把「刚重连」误判成「不通」——所以失败要再试，每次间隔递增。
+PROBE_RETRIES = 3
+PROBE_RETRY_DELAY = 2.0
+# 隧道刚起来时后台持续重试探测的上限：通了就停，别再刷。
+PROBE_WARMUP_ATTEMPTS = 8
+PROBE_WARMUP_DELAY = 5.0
 
 _URL_RE = re.compile(r"https?://\S+")
 _MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
@@ -89,15 +102,31 @@ HELP_TEXT = """📖 指令图鉴
 
 用：/帮助图鉴 发一张图；群里只 @ 我 也发。
 
-管理：
-/图鉴背景 · /图鉴logo · /图鉴颜色 · /图鉴标题 · /图鉴简介 —— 换外观
-（发图给当前 bot 设专属背景；/图鉴背景 全局 + 图 给所有 bot 设默认）
+调颜色（不设指令，全在面板里）：
+AstrBot 面板 → 左下「扩展功能」→「图鉴外观」。
+（插件详情 →「插件处理器」→「页面」也能进；不用密钥、不用另开网页。）
+10 个部位都是取色器，右边实时预览，松手就存。
+不在电脑前可以发 /图鉴面板 拿本机直连地址；/图鉴链接 里也有。
+
+网页和公网链接是全自动的，装好即用：
+本地端口自己找、密钥自己生成、隧道自己拉、地址变了自己回写，
+进程死了自己重拉，探测不通自己重试。你不用发任何指令。
+想手动管：/图鉴隧道 开|关（快|国内|自动 切模式，令牌 <token> 配 cpolar）。
+
+其它外观：
+/图鉴背景 + 图片 —— 给当前 bot 设背景；加「全局」= 所有 bot 的默认
+/图鉴logo + 图片 —— 设 Logo
+/图鉴基调 浅|深|自动 —— 整体明暗（背景图再暗也能是亮版面）
+/图鉴标题 / /图鉴简介 —— 改图上那两行字
 /图鉴重置 —— 外观全恢复默认
+
+入群与网页：
 /图鉴入群 开|关 —— 开关进群引导
 /图鉴静默 <秒> —— 进群后多久不回话，0 关（只压制自动回复，指令随时可用）
 /图鉴规则 <文字> —— 改网页顶部规则
 /图鉴链接 —— 看网页地址；加「换」换密钥
-/图鉴隧道 开|关 —— 开=公网隧道（cpolar，启动时也会自动开）；令牌 <token> 配一次就好
+/图鉴面板 —— 图鉴外观面板从哪进（含本机直连地址）
+/图鉴隧道 开|关 —— 开=公网隧道；快|国内|自动 切模式
 /图鉴页面 [群号] —— 看某群网页配置
 /图鉴诊断 —— 排查进群不发链接
 
@@ -191,8 +220,8 @@ def _discard_temp(path: Optional[str]) -> None:
 @register(
     PLUGIN_NAME,
     "娜莉灵",
-    "一条指令，把机器人会的一切画成一张暗色科幻风图鉴。群里@一下就发图；背景、Logo、配色想换就换，发张图发条指令秒生效，不用碰文件不用重启",
-    "0.6.2",
+    "一条指令，把机器人会的一切画成一张简洁亮色图鉴。群里@一下就发图；配色在 AstrBot 面板里拖个色块就生效、带实时预览，不用碰文件不用重启。同机多 bot 各自独立：每个 bot 可以有自己的背景图，谁进群就从谁嘴里发图鉴，不会串到别的 bot 上。背景图一律拍平为不透明，可强制浅色基调，再深的背景图也是亮版面。被拉进群时会自动发一条链接，指向一个只给自己人看的浅色网页版图鉴，并顺手掐掉进群那一刻的 LLM 调用。公网默认走 cloudflared 快隧道：不用注册、不用登录、不用实名，插件自己下载客户端、自动拉起、地址变了自动回写",
+    _read_metadata_value("version") or "0.99.9",
 )
 class HelpDexPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -200,6 +229,10 @@ class HelpDexPlugin(Star):
         self.config = config
         self.data_dir = Path(get_astrbot_data_path()).joinpath("plugin_data", PLUGIN_NAME)
         self.style = StyleStore(self.data_dir)
+        # 配置面板里那两个外观项作为**兜底**：style.json 没写时才用它们。
+        # 为什么两处都留：面板写 style.json（改完立刻生效、有预览），
+        # 而配置面板是给「不想开面板」的人用的，两边都不该互相覆盖。
+        self._apply_config_appearance()
         self.server: Optional[PageServer] = None
         self._tunnel = TunnelManager(on_url_changed=self._on_tunnel_url_changed)
         self._quiet: Dict[str, float] = {}
@@ -207,6 +240,7 @@ class HelpDexPlugin(Star):
         self._fired_groups: set = set()
         self._probe_ok: Optional[bool] = None
         self._probed_at: float = 0.0
+        self._probe_warmup: Optional[asyncio.Task] = None
         self._recent: List[dict] = []
         loaded_groups, loaded_per_bot = self._load_known_groups()
         self._known_groups_initialized = loaded_groups is not None
@@ -220,6 +254,10 @@ class HelpDexPlugin(Star):
         self._missing_rounds: Dict[Tuple[str, str], int] = {}
         # 实例对象 -> bot key 的缓存（get_login_info 每个实例只问一次）
         self._inst_keys: Dict[int, str] = {}
+        # bot 身份解析：QQ ↔ platform_id 的学习表 + 连接表直读。
+        # 这是「专属背景对不上」的根治点——以前轮询路径只能拿到
+        # inst_<平台名>_<序号> 这种兜底名，而背景文件是按 QQ 号存的。
+        self.identity = BotIdentity(self.data_dir)
         self._poller = None
         self._tunnel_task: Optional[asyncio.Task] = None
         self._poll_ready = False
@@ -228,6 +266,41 @@ class HelpDexPlugin(Star):
         self._suppress_welcome_until = 0.0
 
     # -------------------- 生命周期 --------------------
+    def _apply_config_appearance(self) -> None:
+        """把配置面板里的外观项同步到 StyleStore。
+
+        规则：**style.json 已有的不覆盖**（那是用户在外观面板里定的，
+        更细、有预览）；style.json 里没有的才用配置面板的值。
+        这样两边不会打架：第一次用配置面板设一次，之后在外观面板里改，
+        再回去改配置面板也不会把面板的设置冲掉。
+        """
+        style_path = self.style._style_path()
+        has_style_file = style_path.is_file()
+        try:
+            raw = json.loads(style_path.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        changed = False
+
+        if "tone" not in raw:
+            tone = self._cfg_str("image_tone").lower()
+            if tone in ("light", "dark", "auto"):
+                self.style.tone = tone
+                changed = True
+
+        if "bg_overlay_strength" not in raw:
+            strength = max(0, min(100, self._cfg_int("bg_overlay_strength", 60)))
+            if strength != self.style.bg_overlay_strength:
+                self.style.bg_overlay_strength = strength
+                changed = True
+
+        if changed and not has_style_file:
+            # 没有 style.json 时才落盘：把配置面板的值固化成 style 的初始值。
+            # 已有 style.json 就不写——那是用户的既有选择，不该被配置面板改动。
+            self.style._save()
+
     async def initialize(self) -> None:
         """服务必须挂在这里而不是 on_astrbot_loaded：后者只在启动时触发一次，
         面板「重载插件」不会重新触发，那样热重载后服务就没了。
@@ -237,20 +310,27 @@ class HelpDexPlugin(Star):
         于是入群检测整个死掉，而表面上只像是「网页功能没开」。
         """
         self._start_group_poll()
-        if not bool(getattr(self.config, "page_enabled", True)):
+        # 0.6.x 留下的 inst_* 兜底键要迁成 QQ 号；这个函数是 async 的，
+        # 之前漏了 await，协程从来没跑过（日志里那条 RuntimeWarning）。
+        await self._migrate_fallback_bot_keys()
+        # 面板页接口：AstrBot 自带的插件页面机制（views/appearance/index.html），
+        # 在面板的「扩展功能 → 图鉴外观」和插件详情的「插件处理器 → 页面」里都能打开，
+        # 用框架自己的登录态鉴权。
+        self._view_api = DexViewApi(self)
+        self._view_api.register()
+        if not self._cfg_bool("page_enabled", True):
             logger.info("[help_dex] 欢迎页服务已在配置里关闭")
             return
-        key = sanitize_access_key(getattr(self.config, "page_access_key", ""))
+        key = sanitize_access_key(self._cfg("page_access_key", ""))
         if not key:
             key = generate_access_key()
             self.config["page_access_key"] = key
             self._save_config()
             logger.info("[help_dex] 已生成页面访问密钥")
-        try:
-            preferred = int(getattr(self.config, "page_port", DEFAULT_PORT) or DEFAULT_PORT)
-        except (TypeError, ValueError):
-            preferred = DEFAULT_PORT
-        self.server = PageServer(self.style, key, preferred, self._page_payload)
+        preferred = self._cfg_int("page_port", DEFAULT_PORT)
+        self.server = PageServer(
+            self.style, key, preferred, self._page_payload, config=self.config
+        )
         try:
             port = await self.server.start()
         except Exception as exc:
@@ -259,7 +339,7 @@ class HelpDexPlugin(Star):
             return
         logger.info(f"[help_dex] 欢迎页服务已启动：http://127.0.0.1:{port}/{key}/")
         if not self._base_url():
-            raw = str(getattr(self.config, "public_base_url", "") or "").strip()
+            raw = self._cfg_str("public_base_url")
             if raw:
                 logger.error("[help_dex] " + LOOPBACK_HINT)
         # 隧道放后台拉：首次会自动下载 cpolar（十几 MB），网络不好要几分钟，
@@ -286,35 +366,56 @@ class HelpDexPlugin(Star):
             logger.warning(f"[help_dex] 隧道初始化异常（不影响其他功能）：{exc}")
 
     async def _restore_tunnel_inner(self, port: int) -> None:
-        if not bool(getattr(self.config, "tunnel_autostart", True)):
+        """启动时把隧道拉回来。
+
+        默认走 **cloudflared 快隧道**：零注册、零登录、零域名，插件自己下载
+        二进制、自己拉进程、自己抓地址。这是「不想注册这里注册那里」的那条路。
+
+        用户配了 cpolar token 就自动切到 cpolar（国内节点，地址同样会自动重取）。
+        两条路都不需要人干预；`tunnel_mode` 可以强制指定。
+
+        地址每次重开都会变，所以这里必然要拿一个新地址写回配置——
+        不然配置里躺着一个已失效的地址，入群发出去就是死链。
+        """
+        if not self._cfg_bool("tunnel_autostart", True):
             logger.info("[help_dex] tunnel_autostart 是关的，启动时不自动拉隧道")
             return
-        if not TunnelManager.has_token():
-            return                      # 没 token，等用户 /图鉴隧道 令牌 <token>
-        raw = str(getattr(self.config, "public_base_url", "") or "").strip()
-        if self._base_url() and not is_cpolar_url(raw):
+        mode = self._cfg_str("tunnel_mode", "quick").lower()
+        raw = self._cfg_str("public_base_url")
+        if self._base_url() and not (is_cpolar_url(raw) or is_cloudflare_url(raw)):
             # 用户自己配了反代/其他公网地址：不动它
-            logger.info("[help_dex] 对外地址不是 cpolar 隧道，请自行确认反代指向本机端口")
+            logger.info("[help_dex] 对外地址不是插件拉的隧道，请自行确认反代指向本机端口")
             return
-        if not TunnelManager.is_available():
-            logger.info("[help_dex] 没找到 cpolar，正在自动下载安装…")
-            try:
-                await TunnelManager.ensure_binary()
-            except Exception as exc:
-                logger.warning(f"[help_dex] cpolar 自动安装失败：{exc}")
-                return
-        logger.info("[help_dex] 正在拉起 cpolar 隧道…")
+        # 自动选择：用户显式指定 mode 时听他的；否则配了 cpolar token 就用
+        # cpolar（国内快），没配就走 cloudflared 快隧道。
+        if mode == "auto":
+            mode = "cpolar" if TunnelManager.has_token() else "quick"
+        if mode not in ("quick", "cpolar"):
+            logger.warning(f"[help_dex] tunnel_mode 配成了 {mode}，按 quick 处理")
+            mode = "quick"
+        if mode == "cpolar" and not TunnelManager.has_token():
+            # 想用 cpolar 但没 token：退回快隧道，别让人白等
+            logger.info("[help_dex] 没配 cpolar token，先用 cloudflared 快隧道")
+            mode = "quick"
+        if mode == "quick":
+            logger.info("[help_dex] 正在拉起 cloudflared 快隧道（没装会自动下载）…")
+        else:
+            logger.info("[help_dex] 正在拉起 cpolar 隧道…")
         try:
-            url = await self._tunnel.start(port)
+            url = await self._tunnel.start(port, mode=mode)
         except Exception as exc:
-            logger.warning(f"[help_dex] cpolar 隧道自动拉起失败：{exc}")
+            logger.warning(f"[help_dex] 隧道自动拉起失败：{exc}")
             return
         if url != raw:
-            logger.info(f"[help_dex] cpolar 隧道地址已更新：{raw or '（无）'} → {url}")
+            logger.info(f"[help_dex] 隧道地址已更新：{raw or '（无）'} → {url}")
         self.config["public_base_url"] = url
         self._save_config()
         self._probe_ok = None
         self._probed_at = 0.0
+        # 和守护进程、和图鉴隧道 开 走同一条路：地址变更 → 挂后台探测预热。
+        # 没有这一步，AstrBot 重启后新域名在 DNS 上还没铺开，本机探测连续
+        # 超时，用户看到的就是「对外地址不通」，于是反复手发 /图鉴隧道 开。
+        self._start_probe_warmup()
 
     async def terminate(self) -> None:
         if self._poller is not None:
@@ -323,12 +424,49 @@ class HelpDexPlugin(Star):
         if self._tunnel_task is not None:
             self._tunnel_task.cancel()
             self._tunnel_task = None
+        if self._probe_warmup is not None:
+            self._probe_warmup.cancel()
+            self._probe_warmup = None
         await self._tunnel.stop()
         if self.server is not None:
             await self.server.stop()
             self.server = None
 
     # -------------------- 内部状态 --------------------
+    def _cfg(self, key: str, default=None):
+        """读配置项，**缺失或为 None 时返回 default**。
+
+        为什么必须有这一层：`AstrBotConfig` 继承 dict，它的 `__getattr__`
+        在键不存在时返回 **None 而不是抛 AttributeError**。所以
+        `getattr(self.config, "page_enabled", True)` 永远拿不到那个 True——
+        键缺失时它返回 None，`bool(None)` 是 False。
+
+        这不是假设，是踩过的坑：配置项从 `_conf_schema.json` 收掉之后，
+        AstrBot 按 schema 重写配置 JSON，那些键直接消失，于是
+        `page_enabled` / `tunnel_autostart` / `group_poll` / `quiet_enabled`
+        / `show_builtin_cmds` 全部静默变成 False——表现就是「网页不开了」
+        「隧道不自启了」，而日志里只有一句「tunnel_autostart 是关的」。
+        """
+        value = getattr(self.config, key, None)
+        return default if value is None else value
+
+    def _cfg_bool(self, key: str, default: bool = False) -> bool:
+        value = self._cfg(key, default)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on", "开")
+        return bool(value)
+
+    def _cfg_int(self, key: str, default: int) -> int:
+        try:
+            return int(self._cfg(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _cfg_str(self, key: str, default: str = "") -> str:
+        return str(self._cfg(key, default) or "").strip()
+
     def _save_config(self) -> None:
         try:
             self.config.save_config()
@@ -384,6 +522,58 @@ class HelpDexPlugin(Star):
         manager = getattr(self.context, "platform_manager", None)
         return list(getattr(manager, "platform_insts", []) or []) if manager else []
 
+    async def _migrate_fallback_bot_keys(self) -> None:
+        """把旧版留下的 `inst_<平台名>_<序号>` 键换成真正的 QQ 号。
+
+        0.6.x 的轮询路径拿不到 QQ（`get_login_info` 在多 bot 下必然失败），
+        于是 `known_groups.json` 的 `per_bot` 里躺着一批兜底名，而背景图
+        文件是按 QQ 号存的——两边对不上，专属背景整个失效。
+
+        迁移规则：对每个兜底键，用新的身份解析重新解析一遍；解析出了 QQ，
+        就把该键下的群基线并到 QQ 键上，并删掉旧键。
+        解析不出（比如那个实例已经不在了）就原样保留——只多建基线，
+        不会误触发。
+        """
+        stale = [key for key in self._known_by_bot if is_fallback_key(key)]
+        if not stale:
+            return
+        # 平台名 → 该实例现在解析出来的 key。兜底名里就带着平台名，
+        # 拿它把「旧键」对回「现在还在的实例」。
+        resolved: Dict[str, str] = {}
+        for index, inst in enumerate(self._platform_instances()):
+            plat = self._platform_id(inst) or "?"
+            resolved[plat] = await self._bot_key_of(inst, index)
+        moved = 0
+        for old_key in stale:
+            # 兜底名是 inst_<平台名>_<序号>，而**平台名本身可以含下划线**
+            # （你的就叫「娜莉灵」这种中文名，别人可能叫 my_bot_1）。
+            # 所以不能取 parts[1]——那会把 my_bot_1 截成 my。
+            # 正确做法：去掉开头的 inst_ 和结尾的 _<序号>，中间整段就是平台名。
+            parts = old_key.split("_")
+            plat = "_".join(parts[1:-1]) if len(parts) > 2 else ""
+            new_key = resolved.get(plat)
+            if not new_key or new_key == old_key or is_fallback_key(new_key):
+                continue
+            groups = self._known_by_bot.pop(old_key, set())
+            if groups:
+                self._known_by_bot.setdefault(new_key, set()).update(groups)
+            for pair in [p for p in self._missing_rounds if p[0] == old_key]:
+                self._missing_rounds.pop(pair, None)
+            moved += 1
+            logger.info(
+                f"[help_dex] bot 身份迁移：{old_key} → {new_key}"
+                f"（{len(groups)} 个群的基线已并入）"
+            )
+        if moved:
+            self._known_groups = self._union_of_bot_groups()
+            self._save_known_groups()
+
+    def _union_of_bot_groups(self) -> set:
+        found: set = set()
+        for groups in self._known_by_bot.values():
+            found |= groups
+        return found
+
     async def _fetch_groups_per_instance(self) -> List[dict]:
         """逐个 bot 拉群列表。拉不到的实例**不进结果**——
         调用方保留它上一轮的基线，瞬时故障绝不能判成「退出了所有群」。
@@ -436,38 +626,42 @@ class HelpDexPlugin(Star):
         return rows
 
     async def _bot_key_of(self, inst, index: int) -> str:
-        """bot 的稳定标识：get_login_info 的 QQ 号，重启后也认得出。
-        拿不到就用 平台名+序号 兜底——基线只是新建一次，
-        只多建基线、不会误触发。"""
+        """bot 的稳定标识：QQ 号。拿不到才用兜底名。
+
+        以前这里只有一条 `get_login_info` 的路，而那条路在多 bot 下**必然失败**：
+        aiocqhttp 的反向 ws API 需要知道往哪条连接发，没传 self_id、又不在事件
+        上下文里、且连接数不止一个时，它直接抛 ApiNotAvailable
+        （api_impl.py:129）。群列表轮询三条全中，所以永远拿不到 QQ，
+        于是退化成 `inst_<平台名>_<序号>`——而 `/图鉴背景` 存文件用的是
+        事件上的 QQ 号，两边对不上，专属背景就整个丢了。
+
+        现在按优先级：
+        1. 连接表直读（`_wsr_api_clients` 的键就是 QQ）——零网络、多连接也可用
+        2. 事件路径学到的 `platform_id → QQ`
+        3. 兜底名（只多建基线，不会误触发）
+        """
         cached = self._inst_keys.get(id(inst))
         if cached:
             return cached
-        key = ""
-        bot = getattr(inst, "bot", None)
-        for attr in ("call_api", "call_action"):
-            caller = getattr(bot, attr, None)
-            if not callable(caller):
-                continue
-            try:
-                resp = await asyncio.wait_for(
-                    caller("get_login_info"), timeout=GROUP_POLL_TIMEOUT
-                )
-                raw_data = resp.get("data") if isinstance(resp, dict) else None
-                user = raw_data.get("user_id") if isinstance(raw_data, dict) else None
-                key = str(user or "").strip()
-            except Exception:
-                continue
-            if key:
-                break
-        if not key:
-            key = "inst_{}_{}".format(self._platform_id(inst) or "?", index + 1)
+        key = self.identity.resolve(inst, index)
         self._inst_keys[id(inst)] = key
         return key
 
     async def _find_instance_by_key(self, key: Optional[str]):
+        """按 bot key（QQ）找平台实例。
+
+        key 是兜底名（inst_*）时只能按「解析结果等于它」匹配；
+        key 是 QQ 时优先用学到的 platform_id 精确匹配，避免把
+        「另一个 bot 的实例」认成进群的那个。
+        """
         if not key:
             return None
-        for index, inst in enumerate(self._platform_instances()):
+        want_platform = self.identity.platform_for_identity(key)
+        instances = self._platform_instances()
+        for index, inst in enumerate(instances):
+            if want_platform and platform_id_of(inst) == want_platform:
+                return inst
+        for index, inst in enumerate(instances):
             if await self._bot_key_of(inst, index) == key:
                 return inst
         return None
@@ -502,6 +696,44 @@ class HelpDexPlugin(Star):
                 return True
             except Exception as exc:
                 logger.warning(f"[help_dex] bot 直连发送失败({attr}): {exc}")
+                continue
+        return False
+
+    async def _send_image_via_instance(self, inst, group_id: str,
+                                       image: bytes) -> bool:
+        """从**这个 bot 自己的连接**直接发群图片。
+
+        以前图片没有直连这条路，`_send_image_to_group` 只走框架路由，
+        于是「A 进群、B 发图」。这里补上，语义与文字直连完全一致。
+
+        图片走 OneBot 的 image 段 + base64 data URI：NapCat / Lagrange 都认，
+        且不需要落临时文件。框架的 `Image` 组件在这里用不上——它是给事件
+        管线用的，直连 API 只认 OneBot 的 message 格式。
+        """
+        try:
+            gid = int(group_id)
+        except (TypeError, ValueError):
+            return False
+        import base64 as _b64
+
+        payload = "base64://" + _b64.b64encode(image).decode("ascii")
+        bot = getattr(inst, "bot", None)
+        for attr in ("call_api", "call_action"):
+            caller = getattr(bot, attr, None)
+            if not callable(caller):
+                continue
+            try:
+                await asyncio.wait_for(
+                    caller(
+                        "send_group_msg",
+                        group_id=gid,
+                        message=[{"type": "image", "data": {"file": payload}}],
+                    ),
+                    timeout=15.0,
+                )
+                return True
+            except Exception as exc:
+                logger.warning(f"[help_dex] bot 直连发图失败({attr}): {exc}")
                 continue
         return False
 
@@ -544,7 +776,23 @@ class HelpDexPlugin(Star):
                 return ""
         return str(getattr(meta, "id", "") or "")
 
-    def _session_ums(self, group_id: str) -> List[str]:
+    def _session_ums(self, group_id: str, platform_id: str = "") -> List[str]:
+        """构造群会话 umo。
+
+        `platform_id` 非空时只返回那一个平台的 umo。这是「图片发错 bot」的
+        另一半根治点：以前它给**所有**平台实例各生成一个 umo，而
+        `context.send_message` 会取第一个 `meta().id` 匹配上的实例
+        （star/context.py:677）——多 bot 时那就是第一个，不是对的那个。
+
+        收敛到单一平台后，即使直连失败要走框架路由，也只可能落到对的那条
+        连接上，不会串到别的 bot 嘴里。
+        """
+        if platform_id:
+            return [
+                "{}:{}:{}".format(
+                    platform_id, MessageType.GROUP_MESSAGE.value, group_id
+                )
+            ]
         umos: List[str] = []
         for inst in self._platform_instances():
             pid = self._platform_id(inst)
@@ -566,6 +814,16 @@ class HelpDexPlugin(Star):
             inst = await self._find_instance_by_key(via_key)
             if inst is not None and await self._send_via_instance(inst, group_id, text):
                 return True
+            # 直连没成：回落时**只发给那一个平台**，不要遍历所有 bot
+            platform_id = self.identity.platform_for_identity(via_key)
+            if platform_id:
+                for umo in self._session_ums(group_id, platform_id):
+                    try:
+                        await self.context.send_message(umo, MessageChain([Plain(text)]))
+                        return True
+                    except Exception as exc:
+                        logger.warning(f"[help_dex] 主动发消息失败({umo}): {exc}")
+                return False
         for umo in self._session_ums(group_id):
             try:
                 await self.context.send_message(umo, MessageChain([Plain(text)]))
@@ -574,8 +832,29 @@ class HelpDexPlugin(Star):
                 logger.warning(f"[help_dex] 主动发消息失败({umo}): {exc}")
         return False
 
-    async def _send_image_to_group(self, group_id: str, image: bytes) -> bool:
-        """发一张图到群（入群兜底用）。发送失败只记日志，不重试。"""
+    async def _send_image_to_group(self, group_id: str, image: bytes,
+                                   via_key: Optional[str] = None) -> bool:
+        """发一张图到群（入群兜底用）。发送失败只记日志，不重试。
+
+        `via_key` 是谁进的群：**必须从它自己嘴里发**。以前这个函数完全
+        不吃 via_key，图片只走框架路由，于是「A 进群、B 发图」。
+        """
+        if via_key:
+            inst = await self._find_instance_by_key(via_key)
+            if inst is not None and await self._send_image_via_instance(
+                inst, group_id, image
+            ):
+                return True
+            platform_id = self.identity.platform_for_identity(via_key)
+            if platform_id:
+                chain = MessageChain([Image.fromBytes(image)])
+                for umo in self._session_ums(group_id, platform_id):
+                    try:
+                        await self.context.send_message(umo, chain)
+                        return True
+                    except Exception as exc:
+                        logger.warning(f"[help_dex] 主动发图失败({umo}): {exc}")
+                return False
         chain = MessageChain([Image.fromBytes(image)])
         for umo in self._session_ums(group_id):
             try:
@@ -592,12 +871,16 @@ class HelpDexPlugin(Star):
         发不出去就是发不出去：不登记、不重试、不补发。调用方拿到 False
         会改用图鉴图片兜底，兜底也发不出去就只记一条日志。
         via_key 是谁刚进群的 bot：从它自己的嘴开口。
+
+        探测不通也照样发：快隧道每次重连都换域名，新域名的 DNS 在全球 CDN
+        上要几秒到几十秒才铺开，这期间本机探测必然超时。那不是「功能坏了」，
+        只是「还没铺开」。所以这里走 tolerant：隧道进程活着、地址拿到了就发。
         """
-        link = await self._resolve_link(group_id)
+        link = await self._resolve_link(group_id, tolerant=True)
         if not link:
             return False
         template = (
-            str(getattr(self.config, "welcome_text", "") or "").strip()
+            self._cfg_str("welcome_text")
             or DEFAULT_WELCOME_TEXT
         )
         await self._send_to_group(group_id, template.replace("{link}", link),
@@ -611,7 +894,7 @@ class HelpDexPlugin(Star):
         who = f"（bot {via_key}）" if via_key else ""
         logger.info(f"[help_dex] 群 {group_id} 新出现在群列表里{who}，按入群处理")
         self._open_quiet(group_id)
-        if not bool(getattr(self.config, "welcome_enabled", True)):
+        if not self._cfg_bool("welcome_enabled", True):
             return
         if not self._claim_group(group_id):
             return
@@ -619,7 +902,7 @@ class HelpDexPlugin(Star):
             return
         image = self._render_image(bot_id=via_key)
         if image:
-            await self._send_image_to_group(group_id, image)
+            await self._send_image_to_group(group_id, image, via_key=via_key)
 
     async def _apply_group_snapshot(self, rows: List[dict]) -> None:
         """应用一轮成功拉取。rows 里每个元素是某个 bot 的群列表。
@@ -730,7 +1013,7 @@ class HelpDexPlugin(Star):
             logger.info(f"[help_dex] 机器人离开群 {group_id}，已清理入群去重状态")
 
     def _start_group_poll(self) -> None:
-        if not bool(getattr(self.config, "group_poll", True)):
+        if not self._cfg_bool("group_poll", True):
             logger.info("[help_dex] 群列表轮询已在配置里关闭")
             return
         if self._poller is not None and not self._poller.done():
@@ -771,10 +1054,25 @@ class HelpDexPlugin(Star):
             return None
 
     def _bot_id_for(self, event: AstrMessageEvent) -> Optional[str]:
-        """当前事件属于哪个 bot。取 self_id（QQ 号）当 bot 标识。"""
+        """当前事件属于哪个 bot。取 self_id（QQ 号）当 bot 标识。
+
+        顺手把 `QQ ↔ platform_id` 学下来：这是轮询路径唯一的身份来源
+        （轮询是后台任务，拿不到事件，只能靠这里学过的东西）。
+        """
         getter = getattr(event, "get_self_id", None)
         value = str(getter() or "").strip() if callable(getter) else ""
-        return value or None
+        identity = sanitize_identity(value)
+        if identity:
+            platform_getter = getattr(event, "get_platform_id", None)
+            platform_id = (
+                str(platform_getter() or "").strip() if callable(platform_getter) else ""
+            )
+            if not platform_id:
+                meta = getattr(event, "platform_meta", None)
+                platform_id = str(getattr(meta, "id", "") or "").strip()
+            if platform_id:
+                self.identity.learn(identity, platform_id)
+        return identity or None
 
     def _public_commands(self) -> Dict[str, List[dict]]:
         """页面对公网开放，管理员指令一律不上页。
@@ -812,7 +1110,7 @@ class HelpDexPlugin(Star):
         但群里的人在手机上点，127.0.0.1 指的是他自己的手机；
         192.168.x.x 同理。不在探测之前拦掉，就会报出「已探测通过」这种骗人的话。
         """
-        base = str(getattr(self.config, "public_base_url", "") or "").strip()
+        base = self._cfg_str("public_base_url")
         if not base:
             return ""
         if not base.startswith(("http://", "https://")):
@@ -841,7 +1139,7 @@ class HelpDexPlugin(Star):
                 pass
         return not HelpDexPlugin._group_of(event)
 
-    async def _probe_public_link(self) -> bool:
+    async def _probe_public_link(self, retries: int = PROBE_RETRIES) -> bool:
         """自己探一下对外地址通不通。
 
         探不通就退回发图鉴图片——在群里发一条点不开的死链，比发张图糟得多。
@@ -849,26 +1147,47 @@ class HelpDexPlugin(Star):
         所以回环与内网地址必须由 _base_url() 在探测之前就拦掉。
 
         刚改完地址或刚换密钥，用 force 立刻重探一次。
+
+        **为什么要重试**：快隧道的地址每次重连都会变，而 trycloudflare.com
+        的 DNS 在全球 CDN 上传播要几秒到几十秒。这期间从本机探必然超时
+        （aiohttp 的 TimeoutError 连 message 都是空的，日志里只剩一个冒号），
+        于是「自启明明成功了，用户看到的却是不通」。所以超时给足、
+        失败还要再试，别让一次网络抖动判成功能坏掉。
         """
         probe_url = self._public_link()
         if not probe_url:
             self._probe_ok = False
             self._probed_at = time.time()
             return False
-        try:
-            timeout = aiohttp.ClientTimeout(total=PROBE_TIMEOUT)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(probe_url, allow_redirects=True) as resp:
-                    await resp.read()
-                    # 能收到 HTTP 响应就说明 DNS 和链路都通，剩下的属于配置问题
-                    ok = resp.status < 500
-        except Exception as exc:
-            logger.info(f"[help_dex] 探测对外地址不通: {exc}")
-            ok = False
-        self._probe_ok = ok
+        last_error = ""
+        for attempt in range(max(1, int(retries))):
+            if attempt:
+                await asyncio.sleep(PROBE_RETRY_DELAY * attempt)
+            try:
+                timeout = aiohttp.ClientTimeout(total=PROBE_TIMEOUT)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(probe_url, allow_redirects=True) as resp:
+                        await resp.read()
+                        # 能收到 HTTP 响应就说明 DNS 和链路都通，剩下的属于配置问题
+                        ok = resp.status < 500
+            except asyncio.TimeoutError:
+                # Python 3.11 起 TimeoutError 的 str() 是空的，得自己写原因
+                last_error = "连接超时（{}s）".format(PROBE_TIMEOUT)
+                continue
+            except Exception as exc:
+                last_error = str(exc) or exc.__class__.__name__
+                if "getaddrinfo" in last_error or "Name or service not known" in last_error:
+                    # 域名还没解析出来：这是传播延迟，不是配置错误
+                    last_error = "域名还没解析出来（{}）".format(last_error)
+                continue
+            self._probe_ok = ok
+            self._probed_at = time.time()
+            logger.info(f"[help_dex] 对外地址探测结果: {'通' if ok else '不通'}（{probe_url}）")
+            return ok
+        logger.info(f"[help_dex] 探测对外地址不通（试了 {retries} 次）: {last_error}")
+        self._probe_ok = False
         self._probed_at = time.time()
-        logger.info(f"[help_dex] 对外地址探测结果: {'通' if ok else '不通'}（{probe_url}）")
-        return ok
+        return False
 
     def _on_tunnel_url_changed(self, url: str) -> None:
         """守护进程重开隧道后地址会变，必须立刻回写配置。
@@ -878,23 +1197,61 @@ class HelpDexPlugin(Star):
         """
         if not url:
             return
-        changed = str(getattr(self.config, "public_base_url", "") or "").strip() != url
+        changed = self._cfg_str("public_base_url") != url
         if changed:
             self.config["public_base_url"] = url
             self._save_config()
             self._probe_ok = None
             self._probed_at = 0.0
             logger.info(f"[help_dex] 隧道地址已更新并写回配置：{url}")
+        # 新域名的 DNS 要在全球 CDN 上传播，本机探测会连续超时。
+        # 不起个后台任务去等它，用户看到的就永远是「不通」，然后反复手发
+        # /图鉴隧道 开——那就不叫自启。这里主动重试到通为止。
+        self._start_probe_warmup()
 
-    async def _resolve_link(self, group_id: str = "", force: bool = False) -> Optional[str]:
+    def _start_probe_warmup(self) -> None:
+        """后台把探测刷到「通」为止。
+
+        幂等：已有任务在跑就不重复起。通了立刻停，失败最多试
+        PROBE_WARMUP_ATTEMPTS 次，不会无限刷。
+        """
+        if self._probe_warmup is not None and not self._probe_warmup.done():
+            return
+
+        async def warm() -> None:
+            for _ in range(PROBE_WARMUP_ATTEMPTS):
+                if self._probe_ok is True:
+                    return
+                await asyncio.sleep(PROBE_WARMUP_DELAY)
+                try:
+                    if await self._probe_public_link():
+                        return
+                except Exception:
+                    return
+
+        self._probe_warmup = asyncio.create_task(warm())
+
+    async def _resolve_link(
+        self, group_id: str = "", force: bool = False, tolerant: bool = False
+    ) -> Optional[str]:
+        """拿一个可以往群里发的链接。
+
+        `tolerant=True` 用于入群欢迎：隧道进程在跑、地址也拿到了，就发。
+        探测不通多半是刚重连、新域名的 DNS 还在传播（本机探不到 ≠ 别人打不开），
+        这时候宁可发一条「稍慢几秒才打开」的链接，也不要退回发图片——
+        那就成了用户说的「自启没生效」。
+
+        `tolerant=False`（/图鉴链接）照旧如实报状态：不通就说不通，
+        但会把后台重试挂上，让下一条指令看到的已经是通的。
+        """
         link = self._public_link(group_id)
         if not link:
             return None
-        # 存的是 cpolar 地址、但隧道进程根本没在跑：不用等探测也知道打不开。
-        # 非 cpolar 地址（用户自配反代等）不做这个判定——那种地址的生命周期
-        # 不归这里管。
+        # 存的是插件拉的隧道地址、但进程根本没在跑：不用等探测也知道打不开。
+        # 用户自配的反代地址不做这个判定——那种地址的生命周期不归这里管。
         base = self._base_url()
-        if is_cpolar_url(base) and not self._tunnel.running():
+        tunnel_addr = is_cpolar_url(base) or is_cloudflare_url(base)
+        if tunnel_addr and not self._tunnel.running():
             self._probe_ok = False
             self._probed_at = time.time()
             self._link_down_reason = (
@@ -902,7 +1259,7 @@ class HelpDexPlugin(Star):
             )
             return None
         # 进程在跑但地址还没拿到（刚重开、还在握手）：此时发链接必然是死链
-        if is_cpolar_url(base) and not self._tunnel.url:
+        if tunnel_addr and not self._tunnel.url:
             self._probe_ok = False
             self._probed_at = time.time()
             self._link_down_reason = "隧道刚重开、地址还没就绪，稍等几秒再试。"
@@ -911,12 +1268,18 @@ class HelpDexPlugin(Star):
             self._probe_ok is not None and (time.time() - self._probed_at) < PROBE_TTL
         )
         if fresh and not force:
-            return link if self._probe_ok else None
+            if self._probe_ok:
+                return link
+            # 探测过且不通：隧道在跑说明只是 DNS 还在传播，后台去刷通它
+            self._start_probe_warmup()
+            return link if tolerant else None
         if await self._probe_public_link():
             return link
+        # 探不通：隧道进程活着就挂个后台重试，然后按调用方意图决定发不发
+        self._start_probe_warmup()
         if not self._link_down_reason:
             self._link_down_reason = "这个地址现在访问不到"
-        return None
+        return link if tolerant else None
 
     # -------------------- 入群检测 --------------------
     @staticmethod
@@ -938,7 +1301,10 @@ class HelpDexPlugin(Star):
         group_id = self._group_of(event)
         if not group_id:
             return "", False
-        mode = str(getattr(self.config, "welcome_detect", "notice") or "notice").lower()
+        # 默认 both：通知 + 群列表两条路都用。只认通知会漏（某些 OneBot
+        # 实现根本不上报 group_increase），只认群列表首轮又要等 8 秒。
+        # 这个项已从面板收掉，老配置里写着什么就照旧用什么。
+        mode = self._cfg_str("welcome_detect", "both").lower()
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
         notice = str(raw.get("notice_type") or "") if isinstance(raw, dict) else ""
         # 每条都记一条，「入群不触发」这种事光看图猜不出来
@@ -992,7 +1358,7 @@ class HelpDexPlugin(Star):
             return
         self._open_quiet(group_id)
         try:
-            quiet = int(getattr(self.config, "welcome_quiet_seconds", 60) or 0)
+            quiet = self._cfg_int("welcome_quiet_seconds", 60)
         except (TypeError, ValueError):
             quiet = 60
         left = self._quiet_left(group_id)
@@ -1003,10 +1369,10 @@ class HelpDexPlugin(Star):
             )
         )
         yield event.plain_result("\n".join(lines))
-        link = await self._resolve_link(group_id)
+        link = await self._resolve_link(group_id, tolerant=True)
         if link:
             template = (
-                str(getattr(self.config, "welcome_text", "") or "").strip()
+                self._cfg_str("welcome_text")
                 or DEFAULT_WELCOME_TEXT
             )
             yield event.plain_result(template.replace("{link}", link))
@@ -1021,10 +1387,10 @@ class HelpDexPlugin(Star):
             yield event.plain_result("👋（图鉴也渲染失败了，看后台日志）")
 
     def _open_quiet(self, group_id: str) -> None:
-        if not bool(getattr(self.config, "quiet_enabled", True)):
+        if not self._cfg_bool("quiet_enabled", True):
             return
         try:
-            seconds = int(getattr(self.config, "welcome_quiet_seconds", 60) or 0)
+            seconds = self._cfg_int("welcome_quiet_seconds", 60)
         except (TypeError, ValueError):
             seconds = 60
         if seconds > 0:
@@ -1072,11 +1438,13 @@ class HelpDexPlugin(Star):
         logger.info(f"[help_dex] 群 {group_id} 触发入群引导")
         # 事件上的 self_id 就是「刚进群的 bot」。欢迎语必须从那 bot 自己嘴里发，
         # 不能让同机另一个 bot 替它开口。
-        via_key = str(event.get_self_id() or "").strip() or None
+        # `_bot_id_for` 除了取 QQ，还会顺手把 QQ ↔ platform_id 学下来——
+        # 那是轮询路径唯一的身份来源，别在这里图省事直接读 self_id。
+        via_key = self._bot_id_for(event)
         if await self._deliver_welcome(group_id, via_key=via_key):
             return
         # 链接不可用：直接发图鉴兜底，不登记、不重试。
-        image = self._render_image(bot_id=self._bot_id_for(event))
+        image = self._render_image(bot_id=via_key)
         if image:
             await self._announce(event, None, image)
 
@@ -1139,9 +1507,11 @@ class HelpDexPlugin(Star):
             yield event.plain_result("图鉴绘制失败了，请看后台日志排查。")
         else:
             yield event.chain_result([Image.fromBytes(image)])
-        # 私聊时把网页地址也给他，方便转到需要的地方
+        # 私聊时把网页地址也给他，方便转到需要的地方。
+        # 这里也走 tolerant：探测不通通常是新域名还没铺开，不是坏了，
+        # 直接把链接给他，让他自己点开看。
         if self._is_private(event):
-            link = await self._resolve_link()
+            link = await self._resolve_link(tolerant=True)
             if link:
                 yield event.plain_result(
                     f"网页版也在这儿（每条指令都能一键复制）：\n{link}"
@@ -1267,36 +1637,59 @@ class HelpDexPlugin(Star):
             )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("图鉴颜色")
-    async def set_color(self, event: AstrMessageEvent):
-        """自定义帮助图配色（管理员）"""
-        arg = _arg_after(event.message_str, "图鉴颜色")
+    @filter.command("图鉴基调")
+    async def set_tone(self, event: AstrMessageEvent):
+        """切换图鉴整体明暗（管理员）
+
+        这是为了解决「背景图一深，整张图就黑黑的」：强制浅色会在背景图上
+        叠一层可调强度的白蒙版，文字固定走深色，版面永远是亮的。
+        """
+        arg = _arg_after(event.message_str, "图鉴基调").strip()
         if not arg:
-            usage = "用法：/图鉴颜色 <部位> <颜色>，如 /图鉴颜色 标题 #FF5733\n"
-            usage += "部位：背景 标题 副标题 区块 指令 描述 强调 卡片 边框 页脚\n"
-            usage += "「背景」支持两个颜色做渐变；「卡片」支持 8 位带透明度（#RRGGBBAA）\n\n"
-            usage += "当前配色：\n" + self.style.color_summary()
-            yield event.plain_result(usage)
+            lines = [
+                "当前基调：{}".format(self.style.tone_label()),
+                "背景蒙版强度：{}".format(self.style.bg_overlay_strength),
+                "",
+                "换基调：/图鉴基调 浅｜深｜自动",
+                "  · 浅＝强制浅色，背景图再暗也是亮版面（治「黑黑的」）",
+                "  · 深＝强制深色",
+                "  · 自动＝跟着背景图明暗走（默认）",
+                "",
+                "蒙版强度：/图鉴基调 蒙版 <0~100>",
+                "  只在设了背景图时起作用，越高背景越淡、字越清晰，0＝完全露出背景图",
+            ]
+            yield event.plain_result("\n".join(lines))
             return
-        if arg == "重置":
-            self.style.reset_color()
-            yield event.plain_result("✅ 配色已全部恢复默认。")
-            return
-        parts = arg.split()
-        key = parts[0]
-        if key == "重置":
-            if len(parts) > 1:
-                self.style.reset_color(parts[1])
-                yield event.plain_result(f"✅ 「{parts[1]}」已恢复默认。")
-            else:
-                self.style.reset_color()
-                yield event.plain_result("✅ 配色已全部恢复默认。")
-            return
-        error = self.style.set_color(key, parts[1:])
+
+        # 蒙版强度：/图鉴基调 蒙版 70
+        for prefix in ("蒙版", "强度"):
+            if arg.startswith(prefix):
+                rest = arg[len(prefix):].strip(" ：:=")
+                try:
+                    value = int(rest)
+                except ValueError:
+                    yield event.plain_result("请填 0~100 的整数，如 /图鉴基调 蒙版 70")
+                    return
+                error = self.style.set_bg_overlay_strength(value)
+                if error:
+                    yield event.plain_result(f"❌ {error}")
+                    return
+                yield event.plain_result(
+                    "✅ 背景蒙版强度已设为 {}，发 /帮助图鉴 看看效果～".format(
+                        self.style.bg_overlay_strength
+                    )
+                )
+                return
+
+        error = self.style.set_tone(arg)
         if error:
-            yield event.plain_result(f"❌ {error}\n部位：背景 标题 副标题 区块 指令 描述 强调 卡片 边框 页脚")
+            yield event.plain_result(f"❌ {error}")
             return
-        yield event.plain_result(f"✅ 「{key}」颜色已更新，发 /帮助图鉴 看看效果～")
+        yield event.plain_result(
+            "✅ 基调已切到「{}」，发 /帮助图鉴 看看效果～".format(
+                self.style.tone_label()
+            )
+        )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("图鉴标题")
@@ -1386,10 +1779,10 @@ class HelpDexPlugin(Star):
         else:
             lines = [
                 "入群欢迎：{}".format(
-                    "开" if bool(getattr(self.config, "welcome_enabled", True)) else "关"
+                    "开" if self._cfg_bool("welcome_enabled", True) else "关"
                 ),
                 "进群静默：{}".format(
-                    "开" if bool(getattr(self.config, "quiet_enabled", True)) else "关"
+                    "开" if self._cfg_bool("quiet_enabled", True) else "关"
                 ),
                 "",
                 "开关：/图鉴入群 开｜关　　只开关静默：/图鉴入群 静默开｜静默关",
@@ -1408,7 +1801,7 @@ class HelpDexPlugin(Star):
         """设置进群后多久不自动回话（管理员）"""
         arg = _arg_after(event.message_str, "图鉴静默")
         if not arg:
-            current = getattr(self.config, "welcome_quiet_seconds", 60)
+            current = self._cfg_int("welcome_quiet_seconds", 60)
             yield event.plain_result(
                 "进群静默：{}\n".format(f"{current} 秒" if current else "关")
                 + "作用：进群后这段时间，别人 @ 我我不会自动回，\n"
@@ -1440,7 +1833,7 @@ class HelpDexPlugin(Star):
                 "欢迎页服务：❌ 没跑（配置里的 page_enabled 是关的？或者启动时报错了，看后台日志）"
             ]
         lines = [f"欢迎页服务：✅ 在跑，本机 127.0.0.1:{self.server.port}（只监听本机）"]
-        raw = str(getattr(self.config, "public_base_url", "") or "").strip()
+        raw = self._cfg_str("public_base_url")
         kind = classify_base_url(raw if "//" in raw else "//" + raw if raw else "")
         if not raw:
             lines += [
@@ -1469,20 +1862,35 @@ class HelpDexPlugin(Star):
             lines.append(f"对外地址：{raw}（还没探过，发 /图鉴链接 试一次）")
         return lines
 
+    def _panel_url_line(self) -> str:
+        """调色面板地址（插件本机 HTTP 服务上的 /panel 备用入口）。
+
+        主入口是 AstrBot 自带的「插件页面」：面板左下「扩展功能 → 图鉴外观」。
+        那个页面走 dashboard 登录态，不需要密钥、也不会被公网隧道带出去。
+        这里的 /panel 只是给「不在电脑前 / 想直接在浏览器打开」的人用的兜底。
+        """
+        if self.server is None:
+            return "（欢迎页服务没跑，先把配置里的 page_enabled 打开）"
+        url = self.server.panel_link()
+        return url or "（端口还没就绪，稍等再试）"
+
     def _setup_guide(self) -> str:
         base = self._base_url()
         if base and self._probe_ok:
             return ""
-        if not TunnelManager.is_available():
+        mode = self._effective_tunnel_mode()
+        if mode == "quick":
             return (
-                "\n\n发 /图鉴隧道 开 就行：没装 cpolar 会自动下载安装，"
-                "缺什么都它自己补。"
+                "\n\n修好只要一条指令：发 /图鉴隧道 开。\n"
+                "它走 cloudflared 快隧道——**不用注册、不用登录、不用实名**，\n"
+                "没装 cloudflared 也会自己下载。"
             )
         if not TunnelManager.has_token():
             return (
-                "\n\n修好只要两步：去 https://www.cpolar.com 注册（免费），"
-                "把后台「验证」页的 authtoken 发过来：/图鉴隧道 令牌 <token>。\n"
-                "（不用绑卡、不用浏览器授权、不用域名）"
+                "\n\n现在走的是 cpolar，还差一个 token：\n"
+                "去 https://www.cpolar.com 注册（免费），把后台「验证」页的 "
+                "authtoken 发过来：/图鉴隧道 令牌 <token>。\n"
+                "不想注册就发 /图鉴隧道 快，切回不用账号的快隧道。"
             )
         return "\n\n修好只要一条指令：发 /图鉴隧道 开，它会拉起 cpolar 隧道并把地址换好。"
 
@@ -1517,7 +1925,7 @@ class HelpDexPlugin(Star):
             # 其余才是「真的打不开」。含糊过去只会让人反复试。
             reason = self._link_down_reason
             if not reason:
-                raw = str(getattr(self.config, "public_base_url", "") or "").strip()
+                raw = self._cfg_str("public_base_url")
                 kind = classify_base_url(raw if "//" in raw else "//" + raw if raw else "")
                 if kind == "loopback":
                     reason = "❗ 地址白填了（127.0.0.1 / localhost）"
@@ -1531,15 +1939,49 @@ class HelpDexPlugin(Star):
             return
         yield event.plain_result(
             f"🔗 欢迎页地址：\n{link}\n\n{status}\n"
-            "「/图鉴链接 换」可以轮换密钥，旧地址会立刻失效。"
+            "「/图鉴链接 换」可以轮换密钥，旧地址会立刻失效。\n\n"
+            "━━━━━━━━━━━━━━\n"
+            "🎨 调颜色（推荐，不用记地址）：\n"
+            "AstrBot 面板 → 左下「扩展功能」→「图鉴外观」\n"
+            "（插件详情的「插件处理器 → 页面」里也能进）\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"备用直连（只在本机有效）：\n{self._panel_url_line()}\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "10 个部位都有取色器，右边实时预览。"
         )
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("图鉴面板")
+    async def show_panel(self, event: AstrMessageEvent):
+        """告诉我图鉴外观面板从哪进（管理员）"""
+        lines = [
+            "🎨 图鉴外观面板",
+            "① 推荐：AstrBot 面板 → 左下「扩展功能」→「图鉴外观」",
+            "② 插件详情 → 「插件处理器」→「页面」→「图鉴外观」",
+            "这两条都走面板登录态，不用密钥。",
+        ]
+        if self.server is not None:
+            lines += [
+                "",
+                "③ 本机浏览器直连（备用）：",
+                self._panel_url_line(),
+            ]
+        lines += [
+            "",
+            "颜色、明暗、卡片不透明度、背景蒙版都能调，右边实时预览。",
+        ]
+        yield event.plain_result("\n".join(lines))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("图鉴隧道")
     async def tunnel(self, event: AstrMessageEvent):
-        """开/关公网隧道，配 cpolar token（管理员）
+        """开/关公网隧道，切模式，配 cpolar token（管理员）
 
         开/关/配 token 都是把欢迎页暴露到公网，只认管理员手动下令。
+
+        两条隧道：
+        - 快隧道（默认）：cloudflared，**不用注册不用登录**
+        - cpolar：国内节点，要注册一次粘 token
         """
         arg = _arg_after(event.message_str, "图鉴隧道")
         if arg in ("关", "关闭", "off", "停止", "停"):
@@ -1567,9 +2009,12 @@ class HelpDexPlugin(Star):
             except TunnelError as exc:
                 yield event.plain_result(f"❌ {exc}")
                 return
-            yield event.plain_result("✅ token 已保存。")
-            # 顺手直接把隧道拉起来——用户贴 token 的意图就是要用，
-            # 不该再让他多发一条指令。服务没就绪时不算失败：启动后会自动拉起。
+            # 存了 token 就切到 cpolar：用户贴 token 的意图就是用国内节点，
+            # 不该再让他多发一条指令去切模式。
+            self.config["tunnel_mode"] = "cpolar"
+            self._save_config()
+            yield event.plain_result("✅ token 已保存，已切到 cpolar。")
+            # 顺手直接把隧道拉起来。服务没就绪时不算失败：启动后会自动拉起。
             if self.server is None:
                 yield event.plain_result(
                     "欢迎页服务没在跑（page_enabled 关着），重新加载插件后会自动拉起隧道。"
@@ -1578,28 +2023,68 @@ class HelpDexPlugin(Star):
             async for line in self._start_tunnel_flow(event):
                 yield line
             return
+        # 模式切换：快隧道 / cpolar / 自动
+        if arg in ("快", "快隧道", "quick", "cloudflare", "免费"):
+            self.config["tunnel_mode"] = "quick"
+            self._save_config()
+            yield event.plain_result(
+                "✅ 已切到 cloudflared 快隧道（不用注册不用登录）。\n"
+                "下次发 /图鉴隧道 开 或重启插件时生效。"
+            )
+            return
+        if arg in ("国内", "cpolar", "极点"):
+            if not TunnelManager.has_token():
+                yield event.plain_result(self._token_guide_text())
+                return
+            self.config["tunnel_mode"] = "cpolar"
+            self._save_config()
+            yield event.plain_result(
+                "✅ 已切到 cpolar（国内节点）。\n"
+                "下次发 /图鉴隧道 开 或重启插件时生效。"
+            )
+            return
+        if arg in ("自动", "auto"):
+            self.config["tunnel_mode"] = "auto"
+            self._save_config()
+            yield event.plain_result(
+                "✅ 已设为自动：配了 cpolar token 就用 cpolar，否则用快隧道。"
+            )
+            return
         if not arg or arg not in ("开", "开启", "on", "启动", "起"):
             yield event.plain_result(self._tunnel_status_text())
             return
         if self.server is None:
             yield event.plain_result("⚠️ 欢迎页服务没跑起来，先把 page_enabled 打开。")
             return
-        if not TunnelManager.has_token():
-            yield event.plain_result(self._token_guide_text())
-            return
         async for line in self._start_tunnel_flow(event):
             yield line
 
+    def _effective_tunnel_mode(self) -> str:
+        """实际会用哪种隧道。auto = 有 token 用 cpolar，否则快隧道。"""
+        mode = self._cfg_str("tunnel_mode", "quick").lower()
+        if mode == "auto":
+            return "cpolar" if TunnelManager.has_token() else "quick"
+        if mode not in ("quick", "cpolar"):
+            return "quick"
+        if mode == "cpolar" and not TunnelManager.has_token():
+            return "quick"
+        return mode
+
     async def _start_tunnel_flow(self, event: AstrMessageEvent):
         """拉起隧道 + 探测 + 回写配置。供「令牌」「开」两条路复用。"""
-        if TunnelManager.is_available():
-            yield event.plain_result("正在拉起 cpolar 隧道，最多等 45 秒…")
+        mode = self._effective_tunnel_mode()
+        if mode == "quick":
+            if find_cloudflared():
+                yield event.plain_result("正在拉起 cloudflared 快隧道，最多等 60 秒…")
+            else:
+                yield event.plain_result(
+                    "首次运行：正在自动下载 cloudflared 并拉起隧道，最多等两三分钟…\n"
+                    "（这一步不用你注册、不用你登录）"
+                )
         else:
-            yield event.plain_result(
-                "首次运行：正在自动下载安装 cpolar 并拉起隧道，最多等一两分钟…"
-            )
+            yield event.plain_result("正在拉起 cpolar 隧道，最多等 45 秒…")
         try:
-            url = await self._tunnel.start(self.server.port)
+            url = await self._tunnel.start(self.server.port, mode=mode)
         except TunnelError as exc:
             yield event.plain_result(f"❌ 没开成：\n{exc}")
             return
@@ -1611,6 +2096,10 @@ class HelpDexPlugin(Star):
         self._save_config()
         self._probe_ok = None
         self._probed_at = 0.0
+        # 走和守护进程同一条路：地址变更 → 回写 + 挂后台探测预热。
+        # 少了这一步，用户手发 /图鉴隧道 开 拿到的仍是「探测不通」，
+        # 于是他会一直手发——那就不叫自启。
+        self._on_tunnel_url_changed(url)
         link = await self._resolve_link(force=True)
         if link:
             yield event.plain_result(
@@ -1618,40 +2107,57 @@ class HelpDexPlugin(Star):
             )
         else:
             yield event.plain_result(
-                f"⚠️ 隧道起来了，但探测不通：{url}\n"
-                "过一会儿发 /图鉴链接 再试。"
+                f"✅ 隧道已经起来了：\n{url}\n\n"
+                "新域名的 DNS 还在全球 CDN 上铺开，本机探测暂时不通，"
+                "过十几秒再发 /图鉴链接 就是通的。\n"
+                "（期间入群欢迎语照样会带这条链接发出去，不会等你）"
             )
 
     @staticmethod
     def _token_guide_text() -> str:
         return (
-            "📝 就差一步：把 cpolar 的 token 粘进来。\n"
+            "📝 cpolar 要注册一次、粘一次 token。\n"
             "\n"
             "1. 手机或电脑打开 https://www.cpolar.com 注册（免费，邮箱就行）\n"
             "2. 登录后找左侧「验证」页，复制那串 authtoken\n"
             "3. 回来发：/图鉴隧道 令牌 <粘上那串>\n"
             "\n"
-            "以后就全自动了：启动自动拉、地址变了自动补，不用再碰。\n"
-            "免费版：1Mbps 带宽，地址会周期性重置（插件会自动适配）。"
+            "粘完会自动切到 cpolar 并拉起隧道。\n"
+            "免费版：1Mbps 带宽，地址会周期性重置（插件会自动适配）。\n"
+            "\n"
+            "嫌注册麻烦就不用它——默认的 cloudflared 快隧道\n"
+            "不需要账号、不需要登录、不需要实名。发 /图鉴隧道 快 切回去。"
         )
 
     def _tunnel_status_text(self) -> str:
         token, problem = TunnelManager.token_status()
-        lines = ["🚇 隧道状态（cpolar）："]
+        mode = self._effective_tunnel_mode()
+        lines = ["🚇 隧道状态："]
         if problem:
             lines.append("❗ " + problem)
-        if not TunnelManager.is_available():
-            lines.append("cpolar 还没装——不用管，发 /图鉴隧道 开 时会自动下载安装。")
-        elif self._tunnel.running() and self._tunnel.url:
+        mode_label = {
+            "quick": "cloudflared 快隧道（不用注册）",
+            "cpolar": "cpolar（国内节点）",
+        }.get(mode, mode)
+        lines.append(f"模式：{mode_label}")
+        if mode == "quick":
+            if find_cloudflared():
+                lines.append("cloudflared 已就绪")
+            else:
+                lines.append("cloudflared 还没装——不用管，开的时候会自动下载。")
+        else:
+            lines.append("cloudflared 不用管（当前走 cpolar）")
+        if self._tunnel.running() and self._tunnel.url:
             lines.append(f"运行中：{self._tunnel.url}")
         else:
             lines.append("没开")
         if token:
             masked = token[:4] + "…" + token[-4:] if len(token) > 10 else "已配置"
-            lines.append(f"\ntoken：{masked}（已保存）")
+            lines.append(f"\ncpolar token：{masked}（已保存）")
         else:
-            lines.append("\ntoken：❌ 还没配 /图鉴隧道 令牌 <token>")
+            lines.append("\ncpolar token：没配（不影响默认的快隧道）")
         lines.append("\n开：/图鉴隧道 开　关：/图鉴隧道 关")
+        lines.append("切模式：/图鉴隧道 快｜国内｜自动")
         lines.append("⚠️ 开隧道等于把欢迎页开到全互联网（带密钥），链接在群里发过就能被转发。")
         lines.append("隧道只指欢迎页端口，不碰面板 6185。")
         return "\n".join(lines)
@@ -1704,7 +2210,7 @@ class HelpDexPlugin(Star):
         lines = ["🔍 群列表轮询自检："]
         lines.append("平台实例：{} 个".format(len(insts)))
         lines.append("轮询开关：{}".format(
-            "开" if bool(getattr(self.config, "group_poll", True)) else "❌ 关着"
+            "开" if self._cfg_bool("group_poll", True) else "❌ 关着"
         ))
         lines.append("本机服务端口：{}".format(
             self.server.port if self.server is not None else "没跑"
@@ -1755,9 +2261,9 @@ class HelpDexPlugin(Star):
     @filter.command("图鉴诊断")
     async def diagnose(self, event: AstrMessageEvent):
         """排查进群为什么不发链接（所有人可用）"""
-        enabled = bool(getattr(self.config, "welcome_enabled", True))
+        enabled = self._cfg_bool("welcome_enabled", True)
         try:
-            quiet = int(getattr(self.config, "welcome_quiet_seconds", 60) or 0)
+            quiet = self._cfg_int("welcome_quiet_seconds", 60)
         except (TypeError, ValueError):
             quiet = 60
         lines = ["🔧 图鉴诊断"]
@@ -1765,12 +2271,12 @@ class HelpDexPlugin(Star):
         lines.append("【开关】")
         lines.append("进群引导：{}".format("开" if enabled else "❌ 关着"))
         lines.append("静默（只压制自动回话）：{}{}".format(
-            "开" if bool(getattr(self.config, "quiet_enabled", True)) else "关",
+            "开" if self._cfg_bool("quiet_enabled", True) else "关",
             "，{} 秒".format(quiet) if quiet else "",
         ))
         lines.append("判定方式：{}".format(_DETECT_LABELS.get(
-            str(getattr(self.config, "welcome_detect", "notice") or "notice").lower(),
-            getattr(self.config, "welcome_detect", "notice"))))
+            self._cfg_str("welcome_detect", "both").lower(),
+            self._cfg_str("welcome_detect", "both"))))
 
         lines.append("")
         lines.append("【链接】")
@@ -1785,7 +2291,7 @@ class HelpDexPlugin(Star):
         lines.append("【检测】")
         lines.append("群列表轮询：{}".format(
             "开，已知 {} 个群".format(len(self._known_groups))
-            if (self._poller is not None and bool(getattr(self.config, "group_poll", True)))
+            if (self._poller is not None and self._cfg_bool("group_poll", True))
             else "❌ 没开"
         ))
         lines.append("已触发过的群：{} 个".format(len(self._seen_groups)))
@@ -1844,7 +2350,7 @@ class HelpDexPlugin(Star):
             self._save_config()
             yield event.plain_result("✅ 网页使用规则已清空。")
             return
-        current = [str(line) for line in (getattr(self.config, "page_rules", []) or [])]
+        current = [str(line) for line in (self._cfg("page_rules", []) or [])]
         if not arg:
             listing = "\n".join(f"{i}. {line}" for i, line in enumerate(current, 1))
             yield event.plain_result(
@@ -1939,6 +2445,16 @@ class HelpDexPlugin(Star):
         lines.append(f"自定义颜色：{('、'.join(changed)) if changed else '无'}")
         lines.append(f"标题：{self.style.title_override or '默认'}")
         lines.append(f"简介：{self.style.subtitle_override or '默认'}")
+        lines.append(
+            f"基调：{self.style.tone_label()}"
+            + (
+                "（背景蒙版 {}）".format(self.style.bg_overlay_strength)
+                if self.style.tone != "auto"
+                else ""
+            )
+        )
+        lines.append("调颜色（有色块+实时预览）：")
+        lines.append("  " + self._panel_url_line().replace("\n", "\n  "))
         lines.append("全部恢复默认可用 /图鉴重置" if customized else "全部都是默认样式，用 /图鉴帮助 看怎么装扮～")
         lines.append("")
         lines.extend(self._collect_diagnostic())
@@ -1975,7 +2491,7 @@ class HelpDexPlugin(Star):
             (getattr(s, "display_name", "") or getattr(s, "name", "") or "?")
             for s in stars
             if (getattr(s, "name", "") or getattr(s, "display_name", "")) in set(
-                getattr(self.config, "plugin_blacklist", []) or []
+                self._cfg("plugin_blacklist", []) or []
             )
         ]
         if blacklisted:
@@ -1997,7 +2513,7 @@ class HelpDexPlugin(Star):
 
     def _display_name_map(self) -> Dict[str, str]:
         mapping: Dict[str, str] = {}
-        raw = getattr(self.config, "plugin_display_names", []) or []
+        raw = self._cfg("plugin_display_names", []) or []
         if not isinstance(raw, list):
             return mapping
         for item in raw:
@@ -2023,9 +2539,9 @@ class HelpDexPlugin(Star):
             return {}
 
         name_map = self._display_name_map()
-        show_all = bool(getattr(self.config, "show_all_cmds", False))
-        show_builtin = bool(getattr(self.config, "show_builtin_cmds", True))
-        blacklist = set(getattr(self.config, "plugin_blacklist", []) or [])
+        show_all = self._cfg_bool("show_all_cmds", False)
+        show_builtin = self._cfg_bool("show_builtin_cmds", True)
+        blacklist = set(self._cfg("plugin_blacklist", []) or [])
         seen: set = set()
 
         for star in stars:

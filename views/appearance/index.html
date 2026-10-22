@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>图鉴外观</title>
+<style>
+  /* 刻意做得素：这是面板里的一个页，不是独立站点。
+     颜色变量跟随 AstrBot 面板的明暗（body.dark 由桥接上下文切换），
+     这样深浅色主题下都不刺眼。 */
+  :root{
+    --bg:#f6f8fb; --card:#fff; --ink:#16202e; --ink2:#5a6b85; --ink3:#8a97ac;
+    --line:#e4eaf2; --accent:#2f80d8; --accent-soft:#eaf2fc;
+    --ok:#0e8a5f; --warn:#b45309; --danger:#b91c1c;
+    --radius:14px;
+  }
+  body.dark{
+    --bg:#12161d; --card:#1a2029; --ink:#e6ebf2; --ink2:#9aa8bd; --ink3:#6b7a90;
+    --line:#2a323d; --accent:#5aa9f8; --accent-soft:#1c2a3a;
+    --ok:#34d399; --warn:#fbbf24; --danger:#f87171;
+  }
+  *,*::before,*::after{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    line-height:1.6;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1080px;margin:0 auto;padding:20px clamp(14px,3vw,28px) 48px}
+
+  header h1{margin:0;font-size:clamp(19px,2.4vw,25px);font-weight:800;letter-spacing:-.01em}
+  header p{margin:5px 0 0;color:var(--ink2);font-size:13.5px}
+
+  .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:18px 0 16px}
+  .bar select{font:inherit;font-size:13px;padding:7px 10px;color:var(--ink);
+    background:var(--card);border:1px solid var(--line);border-radius:9px;cursor:pointer}
+  .bar select:focus-visible,.btn:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+
+  .btn{font:inherit;font-size:13px;padding:7px 13px;color:var(--ink);background:var(--card);
+    border:1px solid var(--line);border-radius:9px;cursor:pointer;transition:filter .15s}
+  .btn:hover{filter:brightness(.97)}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .btn.danger{color:var(--danger);border-color:var(--danger)}
+  .btn[disabled]{opacity:.5;cursor:not-allowed}
+
+  .grid{display:grid;gap:18px;grid-template-columns:minmax(0,1fr) minmax(0,380px);
+    align-items:start}
+  @media (max-width:900px){.grid{grid-template-columns:1fr}}
+
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+    padding:16px 18px}
+  .card+.card{margin-top:16px}
+  .card h2{margin:0 0 12px;font-size:14px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .card h2::before{content:"";width:7px;height:7px;background:var(--accent);
+    transform:rotate(45deg);border-radius:1px;flex:0 0 auto}
+
+  /* 每个部位一行：色块 + 名字 + hex + 恢复默认 */
+  .row{display:grid;grid-template-columns:52px 1fr auto auto;gap:10px;align-items:center;
+    padding:7px 0;border-bottom:1px solid var(--line)}
+  .row:last-child{border-bottom:0}
+  .row input[type=color]{width:52px;height:30px;padding:0;border:1px solid var(--line);
+    border-radius:7px;background:var(--card);cursor:pointer}
+  .row .name{font-size:13px}
+  .row .hex{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:12px;color:var(--ink2);min-width:74px;text-align:right}
+  .row .undo{border:0;background:transparent;color:var(--ink3);cursor:pointer;font-size:12px;
+    padding:3px 6px;border-radius:6px}
+  .row .undo:hover{color:var(--accent);background:var(--accent-soft)}
+  .row .undo.on{color:var(--accent);font-weight:700}
+
+  .field{display:flex;align-items:center;gap:12px;padding:9px 0}
+  .field label{font-size:13px;width:96px;flex:0 0 auto}
+  .field input[type=range]{flex:1;accent-color:var(--accent)}
+  .field .val{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;
+    color:var(--ink2);width:34px;text-align:right}
+
+  .tones{display:flex;flex-wrap:wrap;gap:8px}
+  .tone{font:inherit;font-size:13px;padding:8px 14px;color:var(--ink);background:var(--card);
+    border:1px solid var(--line);border-radius:999px;cursor:pointer}
+  .tone[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+
+  /* 预览：9:16 竖长方形，实线边框圈起来，看起来像面板里的一张卡 */
+  .shot-wrap{border:2px solid var(--line);border-radius:12px;padding:10px;background:var(--card);
+    min-height:120px;display:flex;align-items:center;justify-content:center}
+  .shot{display:block;width:100%;height:auto;border-radius:6px}
+  .cap{margin:9px 2px 0;font-size:12px;color:var(--ink3);text-align:center}
+
+  .hint{margin:12px 0 0;font-size:12.5px;color:var(--ink2)}
+  .hint code{background:var(--accent-soft);border-radius:4px;padding:1px 5px;font-size:12px}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(16px);
+    background:var(--ink);color:var(--bg);font-size:13px;padding:9px 16px;border-radius:9px;
+    opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:50}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .boot{padding:40px 0;text-align:center;color:var(--ink3);font-size:13.5px}
+  .boot[hidden]{display:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>图鉴外观</h1>
+    <p>颜色、明暗、层次都在这儿调。改完右边立刻重画，就是群里会看到的那张图。</p>
+  </header>
+
+  <div class="bar">
+    <span style="font-size:13px;color:var(--ink2)">
+      配色是全局的（所有 bot 共用）；背景图按 bot 分开，用 <code>/图鉴背景</code> 设。
+    </span>
+    <button class="btn" id="reload" type="button">重新读取</button>
+    <button class="btn danger" id="reset-all" type="button">全部恢复默认</button>
+  </div>
+
+  <div class="grid">
+    <div>
+      <section class="card">
+        <h2>配色</h2>
+        <div id="colors"></div>
+        <p class="hint">
+          点色块直接选色，松手就存。10 个部位都会立刻反映到右边的预览里。
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>明暗与层次</h2>
+        <div class="field">
+          <label for="r-card">卡片不透明度</label>
+          <input type="range" id="r-card" data-key="card_opacity" min="20" max="100" step="1" />
+          <span class="val" id="v-card">–</span>
+        </div>
+        <div class="field">
+          <label for="r-ov">背景蒙版</label>
+          <input type="range" id="r-ov" data-key="bg_overlay_strength" min="0" max="100" step="1" />
+          <span class="val" id="v-ov">–</span>
+        </div>
+        <p class="hint">
+          「背景蒙版」只在设了背景图时起作用：越高背景越淡、字越清楚。设 0 就是完全露出背景图。
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>整体基调</h2>
+        <div class="tones" id="tones">
+          <button class="tone" type="button" data-tone="auto" aria-pressed="false">跟随背景明暗</button>
+          <button class="tone" type="button" data-tone="light" aria-pressed="false">强制浅色</button>
+          <button class="tone" type="button" data-tone="dark" aria-pressed="false">强制深色</button>
+        </div>
+        <p class="hint">
+          背景图一发深就整张图黑乎乎的——选「强制浅色」，它会在背景上铺一层可调厚度的白，
+          文字固定走深色，版面永远是亮的。
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>背景图与 Logo</h2>
+        <p class="hint" style="margin-top:0">
+          背景图一律拍平为不透明（不管原图有没有透明底），Logo 保留透明。<br>
+          <code>/图鉴背景</code> + 图片 → 只给当前 bot；加「全局」→ 所有 bot 的默认。<br>
+          <code>/图鉴logo</code> + 图片 → 设 Logo。<br>
+          标题和简介：<code>/图鉴标题</code>、<code>/图鉴简介</code>。<br>
+          打开方式：AstrBot 面板左下「扩展功能」→「图鉴外观」；手机/其他设备可发
+          <code>/图鉴面板</code> 拿本机地址。
+        </p>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>预览</h2>
+      <div class="shot-wrap">
+        <img class="shot" id="shot" alt="图鉴预览" />
+      </div>
+      <p class="cap" id="cap">正在渲染…</p>
+      <p class="hint">
+        这一张是按你刚调的颜色现画的，跟群里发的那张同一套排版逻辑。<br>
+        想看真实长图（把所有指令都列上），在群里发 <code>/帮助图鉴</code>。
+      </p>
+    </section>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<div class="boot" id="boot">正在读取…</div>
+
+<!-- 注意：这个路径必须一字不差。AstrBot 的 PluginPageService 只认这个
+     字符串，它会在返回 HTML 时把 src 改写成带 asset_token 的真实地址。
+     写成 /api/plugins/...（多一个 s）或 /api/v1/... 都不会被改写，
+     页面会因为拿不到 window.AstrBotPluginPage 而白屏。 -->
+<script src="/api/plugin/page/bridge-sdk.js"></script>
+<script>
+(function(){
+  "use strict";
+  var bridge = window.AstrBotPluginPage || window.AstrBotPluginView;
+  var $ = function(id){ return document.getElementById(id); };
+  var boot = $("boot"), shot = $("shot"), cap = $("cap"), toast = $("toast");
+  var started = false;
+
+  if(!bridge){
+    boot.textContent = "面板桥接没加载上。请重启 AstrBot（或重载插件）后再打开本页。";
+    return;
+  }
+
+  // 10 个可调部位。key 与后端 COLOR_KEYS 对齐。
+  var PARTS = [
+    ["背景", "背景（渐变起点）"],
+    ["标题", "大标题"],
+    ["副标题", "标题下那行小字"],
+    ["区块", "分区名"],
+    ["指令", "指令名"],
+    ["描述", "指令描述"],
+    ["强调", "点缀条 / 高亮"],
+    ["卡片", "指令卡底色"],
+    ["边框", "卡片描边"],
+    ["页脚", "底部那行"]
+  ];
+
+  var state = { colors: {}, custom: {}, tone: "auto",
+                card_opacity: 92, bg_overlay_strength: 60, bot: "" };
+  var timer = null;
+
+  function show(msg){
+    toast.textContent = msg;
+    toast.classList.add("show");
+    clearTimeout(show._t);
+    show._t = setTimeout(function(){ toast.classList.remove("show"); }, 1800);
+  }
+
+  // 桥接的 apiGet/apiPost 直接 resolve 后端 json_response 里的 data，
+  // 不会再套一层 {status, message, data}。这一点和普通 fetch 不同。
+  function get(path, params){
+    return bridge.apiGet(path, params || {});
+  }
+  function post(path, body){
+    return bridge.apiPost(path, body || {});
+  }
+
+  // ---------- 主题跟随 ----------
+  try{
+    bridge.onContext(function(ctx){
+      document.body.classList.toggle("dark", !!(ctx && ctx.isDark));
+    });
+  }catch(e){}
+
+  // ---------- 读写 ----------
+  function applySnapshot(d){
+    if(!d || typeof d !== "object") return;
+    if(d.colors && typeof d.colors === "object") state.colors = d.colors;
+    if(d.custom && typeof d.custom === "object") state.custom = d.custom;
+    if(d.tone) state.tone = d.tone;
+    if(typeof d.card_opacity === "number") state.card_opacity = d.card_opacity;
+    if(typeof d.bg_overlay_strength === "number") state.bg_overlay_strength = d.bg_overlay_strength;
+    renderColors();
+    renderSliders();
+    renderTones();
+  }
+
+  function load(){
+    boot.hidden = false;
+    boot.textContent = "正在读取…";
+    return get("style", {bot: state.bot})
+      .then(function(d){
+        applySnapshot(d);
+        boot.hidden = true;
+        cap.textContent = "实时渲染 · 9:16 竖版示意";
+        refresh();
+      })
+      .catch(function(){
+        boot.hidden = false;
+        boot.textContent = "读取失败，点「重新读取」再试；还不行就看后台日志。";
+      });
+  }
+
+  function refresh(){
+    clearTimeout(timer);
+    cap.textContent = "正在渲染…";
+    timer = setTimeout(function(){
+      get("preview", {bot: state.bot})
+        .then(function(d){
+          if(d && d.image){ shot.src = d.image; cap.textContent = "实时渲染 · 9:16 竖版示意"; }
+          else { cap.textContent = "预览返回为空"; }
+        })
+        .catch(function(){ cap.textContent = "预览渲染失败（看后台日志）"; });
+    }, 180);
+  }
+
+  function save(patch){
+    return post("style", Object.assign({ bot: state.bot }, patch))
+      .then(function(d){
+        // 用后端回写的快照校正本地状态（比如数值被 clamp 过）。
+        applySnapshot(d);
+        refresh();
+        show("已保存");
+      })
+      .catch(function(){ show("保存失败"); });
+  }
+
+  // ---------- 渲染 ----------
+  function renderColors(){
+    var html = [];
+    PARTS.forEach(function(p){
+      var key = p[0], label = p[1];
+      var hex = state.colors[key] || "#000000";
+      var on = state.custom[key] ? " on" : "";
+      html.push(
+        '<div class="row">' +
+          '<input type="color" id="c-' + esc(key) + '" data-key="' + esc(key) + '" value="' + esc(hex) + '" aria-label="' + esc(label) + '" />' +
+          '<span class="name">' + esc(label) + "</span>" +
+          '<span class="hex" id="h-' + esc(key) + '">' + esc(hex) + "</span>" +
+          '<button class="undo' + on + '" type="button" data-key="' + esc(key) + '" title="恢复默认">↺</button>' +
+        "</div>"
+      );
+    });
+    $("colors").innerHTML = html.join("");
+  }
+
+  function renderSliders(){
+    var c = $("r-card"), o = $("r-ov");
+    c.value = state.card_opacity; $("v-card").textContent = state.card_opacity;
+    o.value = state.bg_overlay_strength; $("v-ov").textContent = state.bg_overlay_strength;
+  }
+
+  function renderTones(){
+    Array.prototype.forEach.call(document.querySelectorAll(".tone"), function(btn){
+      btn.setAttribute("aria-pressed", String(btn.dataset.tone === state.tone));
+    });
+  }
+
+  function esc(s){
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){
+      return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
+    });
+  }
+
+  // ---------- 事件 ----------
+  // 色块：拖动时只更新显示，松手才存（不然一次拖动发几十个请求）
+  $("colors").addEventListener("input", function(e){
+    var el = e.target;
+    if(el.type !== "color") return;
+    var key = el.dataset.key;
+    var hexEl = $("h-" + key);
+    if(hexEl) hexEl.textContent = el.value;
+    state.colors[key] = el.value;
+    var undo = el.parentNode.querySelector(".undo");
+    if(undo) undo.classList.add("on");
+    refresh();
+  });
+  $("colors").addEventListener("change", function(e){
+    var el = e.target;
+    if(el.type !== "color") return;
+    save({ colors: buildColors() });
+  });
+
+  // 恢复单个部位
+  $("colors").addEventListener("click", function(e){
+    var btn = e.target;
+    if(!btn.classList.contains("undo")) return;
+    var patch = {};
+    patch["reset_" + btn.dataset.key] = true;
+    save(patch);
+  });
+
+  function buildColors(){
+    var out = {};
+    PARTS.forEach(function(p){
+      if(state.colors[p[0]]) out[p[0]] = state.colors[p[0]];
+    });
+    return out;
+  }
+
+  // 滑杆
+  Array.prototype.forEach.call(document.querySelectorAll('input[type=range]'), function(rng){
+    rng.addEventListener("input", function(){
+      var out = rng.dataset.key === "card_opacity" ? $("v-card") : $("v-ov");
+      out.textContent = rng.value;
+      if(rng.dataset.key === "card_opacity") state.card_opacity = +rng.value;
+      else state.bg_overlay_strength = +rng.value;
+      refresh();
+    });
+    rng.addEventListener("change", function(){
+      var patch = {};
+      patch[rng.dataset.key] = +rng.value;
+      save(patch);
+    });
+  });
+
+  // 基调
+  $("tones").addEventListener("click", function(e){
+    var btn = e.target;
+    if(!btn.classList.contains("tone")) return;
+    state.tone = btn.dataset.tone;
+    renderTones();
+    save({ tone: state.tone });
+  });
+
+  $("reload").addEventListener("click", function(){ load(); });
+
+  $("reset-all").addEventListener("click", function(){
+    if(!window.confirm("把所有颜色、基调、背景、Logo 都恢复默认？")) return;
+    // 后端规定「全部恢复默认」只能全局操作，不能带 bot。
+    post("style", { reset_all: true })
+      .then(function(d){
+        applySnapshot(d);
+        show("已全部恢复默认");
+        refresh();
+      })
+      .catch(function(){ show("操作失败"); });
+  });
+
+  function start(){
+    if(started) return;
+    started = true;
+    load();
+  }
+
+  // 等首帧上下文（主题）到了再读；桥接不推上下文时也别卡死。
+  try{
+    var ready = bridge.ready && bridge.ready();
+    if(ready && typeof ready.then === "function") ready.then(start).catch(start);
+  }catch(e){}
+  setTimeout(start, 1200);
+})();
+</script>
+</body>
+</html>
