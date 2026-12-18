@@ -1,7 +1,7 @@
 name: astrbot_plugin_command_handbook
 display_name: 指令速查手册
 desc: 一条指令，把机器人会的一切画成一张简洁亮色图鉴。群里@一下就发图；配色在 AstrBot 面板里拖个色块就生效、带实时预览，不用碰文件不用重启。同机多 bot 各自独立：每个 bot 可以有自己的背景图，谁进群就从谁嘴里发图鉴，不会串到别的 bot 上。背景图一律拍平为不透明，可强制浅色基调，再深的背景图也是亮版面。被拉进群时会自动发一条链接，指向一个只给自己人看的浅色网页版图鉴（顶部可自定义使用规则，每条指令能一键复制，还能按群定制），并顺手掐掉进群那一刻的 LLM 调用，免得跟群里别的机器人撞车。公网默认走 cloudflared 快隧道：不用注册、不用登录、不用实名，插件自己下载客户端、自动拉起、地址变了自动回写；也支持 cpolar 国内节点（配一次令牌即可）。装好即用，没有一项配置是必须填的
-version: 0.99.10
+version: 0.99.11
 author: 娜莉灵
 repo: https://github.com/AshCond/astrbot_plugin_command_handbook
 astrbot_version: ">=4.27.0"

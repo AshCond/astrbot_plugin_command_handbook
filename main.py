@@ -26,7 +26,7 @@ from astrbot.core.star.filter.permission import PermissionType, PermissionTypeFi
 from astrbot.core.star.star_handler import star_handlers_registry, StarHandlerMetadata
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from .draw import render_help_image, _read_metadata_value
+from .draw import render_help_image, _read_metadata_value, _parse_pair_list
 from .dexview import DexViewApi
 from .identity import (
     BotIdentity,
@@ -101,6 +101,7 @@ _IMAGE_SIGNATURES = (
 HELP_TEXT = """📖 指令速查手册
 
 用：/帮助图鉴 发一张图；群里只 @ 我 也发。
+搜：/图鉴搜索 <关键词> 在聊天里按关键词找指令；网页版顶部也有搜索框。
 
 调颜色（不设指令，全在面板里）：
 AstrBot 面板 → 左下「扩展功能」→「图鉴外观」。
@@ -200,6 +201,57 @@ def _arg_after(text: str, command: str) -> str:
     return raw[index + len(command):].strip()
 
 
+def _arg_after_any(text: str, commands: Tuple[str, ...]) -> str:
+    """带别名的指令取参数：命中哪个别名就从哪个别名后面切。"""
+    raw = (text or "").strip()
+    for command in commands:
+        index = raw.find(command)
+        if index != -1:
+            return raw[index + len(command):].strip()
+    return ""
+
+
+SEARCH_LIMIT = 20
+
+
+def _search_commands(commands: Dict[str, List[dict]], query: str) -> List[Tuple[str, dict]]:
+    """按关键词搜指令。空格分隔多个词（全部命中才算），忽略大小写和开头的 /。"""
+    tokens = [
+        token.casefold().lstrip("/")
+        for token in re.split(r"\s+", (query or "").strip())
+        if token.strip()
+    ]
+    tokens = [token for token in tokens if token]
+    if not tokens:
+        return []
+    query_bare = (query or "").strip().casefold().lstrip("/")
+    scored: List[Tuple[int, int, str, dict]] = []
+    order = 0
+    for plugin, items in commands.items():
+        for item in items:
+            command = str(item.get("command") or "")
+            aliases = [str(alias) for alias in (item.get("aliases") or [])]
+            desc = str(item.get("desc") or "")
+            haystack = " ".join([plugin, command, *aliases, desc]).casefold()
+            if not all(token in haystack for token in tokens):
+                order += 1
+                continue
+            names = [command.casefold(), *[alias.casefold() for alias in aliases]]
+            joined = " ".join(names)
+            if query_bare and any(name == query_bare for name in names):
+                score = 0
+            elif any(name.startswith(token) for name in names for token in tokens):
+                score = 1
+            elif all(token in joined for token in tokens):
+                score = 2
+            else:
+                score = 3
+            scored.append((score, order, plugin, item))
+            order += 1
+    scored.sort(key=lambda row: (row[0], row[1]))
+    return [(plugin, item) for _, _, plugin, item in scored]
+
+
 def _image_components(event: AstrMessageEvent) -> List[Image]:
     try:
         return [m for m in event.get_messages() if isinstance(m, Image)]
@@ -221,7 +273,7 @@ def _discard_temp(path: Optional[str]) -> None:
     PLUGIN_NAME,
     "娜莉灵",
     "一条指令，把机器人会的一切画成一张简洁亮色图鉴。群里@一下就发图；配色在 AstrBot 面板里拖个色块就生效、带实时预览，不用碰文件不用重启。同机多 bot 各自独立：每个 bot 可以有自己的背景图，谁进群就从谁嘴里发图鉴，不会串到别的 bot 上。背景图一律拍平为不透明，可强制浅色基调，再深的背景图也是亮版面。被拉进群时会自动发一条链接，指向一个只给自己人看的浅色网页版图鉴，并顺手掐掉进群那一刻的 LLM 调用。公网默认走 cloudflared 快隧道：不用注册、不用登录、不用实名，插件自己下载客户端、自动拉起、地址变了自动回写",
-    _read_metadata_value("version") or "0.99.10",
+    _read_metadata_value("version") or "0.99.11",
 )
 class HelpDexPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1548,6 +1600,68 @@ class HelpDexPlugin(Star):
         """查看指令速查手册自己的用法"""
         yield event.plain_result(HELP_TEXT)
 
+    @filter.command("图鉴搜索", alias={"指令搜索", "帮助搜索"})
+    async def search_commands(self, event: AstrMessageEvent):
+        """按关键词搜索指令（空格分隔多个词，例如：/图鉴搜索 天气）"""
+        query = _arg_after_any(event.message_str, ("图鉴搜索", "指令搜索", "帮助搜索"))
+        if not query:
+            yield event.plain_result(
+                "🔍 用法：/图鉴搜索 <关键词>\n"
+                "多个词用空格分隔，例如：/图鉴搜索 天气 预报\n"
+                "也可以直接发 /帮助图鉴 看完整图鉴。"
+            )
+            return
+        checker = getattr(event, "is_admin", None)
+        try:
+            is_admin = bool(checker()) if callable(checker) else False
+        except Exception:
+            is_admin = False
+        # 普通用户永远搜不到管理员指令；管理员搜索时不受「显示管理员指令」开关限制。
+        table = self.collect_commands(show_admin=is_admin)
+        custom_pairs = _parse_pair_list(self._cfg("custom_cmds", None))
+        if custom_pairs:
+            table = dict(table)
+            table["自定义命令"] = [
+                {
+                    "command": str(cmd).strip().lstrip("/").strip(),
+                    "desc": desc,
+                    "permission": "everyone",
+                    "aliases": [],
+                }
+                for cmd, desc in custom_pairs
+                if str(cmd).strip().lstrip("/").strip()
+            ]
+        rows = _search_commands(table, query)
+        if not rows:
+            yield event.plain_result(
+                f"🔍 「{query}」没找到匹配的指令。\n"
+                "换个更短的关键词试试，或发 /帮助图鉴 看全部。"
+            )
+            return
+        lines = [f"🔍 「{query}」找到 {len(rows)} 条指令：", ""]
+        last_plugin = None
+        for plugin, item in rows[:SEARCH_LIMIT]:
+            if plugin != last_plugin:
+                lines.append(f"【{plugin}】")
+                last_plugin = plugin
+            command = str(item.get("command") or "")
+            desc = str(item.get("desc") or "")
+            aliases = [str(alias) for alias in (item.get("aliases") or [])]
+            line = f"/{command}"
+            if desc:
+                line += f" — {desc}"
+            if item.get("permission") == "admin":
+                line += "（管理员）"
+            if aliases:
+                line += "（别名：" + "、".join("/" + alias for alias in aliases) + "）"
+            lines.append(line)
+        if len(rows) > SEARCH_LIMIT:
+            lines.append("")
+            lines.append(
+                f"只显示前 {SEARCH_LIMIT} 条，更多结果请在网页版里搜索（发 /图鉴链接 获取地址）。"
+            )
+        yield event.plain_result("\n".join(lines))
+
     # -------------------- 管理员指令 --------------------
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("图鉴背景")
@@ -2529,8 +2643,13 @@ class HelpDexPlugin(Star):
                     break
         return mapping
 
-    def collect_commands(self) -> Dict[str, List[dict]]:
-        """收集所有已激活插件的指令，返回 {插件显示名: [{command, desc, permission}]}"""
+    def collect_commands(self, show_admin: Optional[bool] = None) -> Dict[str, List[dict]]:
+        """收集所有已激活插件的指令。
+
+        返回 {插件显示名: [{command, desc, permission, aliases}]}。
+        command 是完整路径（指令组的子指令带组名前缀），aliases 是其余命令名/别名。
+        show_admin 传 None 时按配置「显示管理员指令」决定；搜索时由调用方显式指定。
+        """
         result: Dict[str, List[dict]] = {}
         try:
             stars = [star for star in self.context.get_all_stars() if star.activated]
@@ -2539,10 +2658,14 @@ class HelpDexPlugin(Star):
             return {}
 
         name_map = self._display_name_map()
-        show_all = self._cfg_bool("show_all_cmds", False)
+        show_all = (
+            self._cfg_bool("show_all_cmds", False)
+            if show_admin is None
+            else bool(show_admin)
+        )
         show_builtin = self._cfg_bool("show_builtin_cmds", True)
         blacklist = set(self._cfg("plugin_blacklist", []) or [])
-        seen: set = set()
+        seen: Dict[tuple, dict] = {}
 
         for star in stars:
             star_name = getattr(star, "name", "") or ""
@@ -2568,26 +2691,40 @@ class HelpDexPlugin(Star):
                     continue
                 if handler.handler_module_path != module_path:
                     continue
-                command_name = None
+                names: List[str] = []
                 for event_filter in handler.event_filters:
-                    if isinstance(event_filter, (CommandFilter, CommandGroupFilter)):
-                        command_name = (
-                            event_filter.command_name
-                            if isinstance(event_filter, CommandFilter)
-                            else event_filter.group_name
-                        )
-                        break
-                if not command_name:
+                    if not isinstance(event_filter, (CommandFilter, CommandGroupFilter)):
+                        continue
+                    try:
+                        candidates = event_filter.get_complete_command_names()
+                    except Exception:
+                        candidates = []
+                    for name in candidates or []:
+                        text = str(name or "").strip()
+                        if text and text not in names:
+                            names.append(text)
+                if not names:
                     continue
+                command_name = names[0]
+                # 别名在框架里存在 set 中，遍历顺序不稳定；排序保证每次显示一致。
+                aliases = sorted(names[1:])
                 permission = self._permission_level(handler)
                 if permission == "admin" and not show_all:
                     continue
                 desc = (handler.desc or "").strip().splitlines()[0].strip() if handler.desc else ""
                 key = (display_name, command_name, desc, permission)
-                if key in seen:
+                existing = seen.get(key)
+                if existing is not None:
+                    for alias in aliases:
+                        if alias not in existing["aliases"]:
+                            existing["aliases"].append(alias)
                     continue
-                seen.add(key)
-                result.setdefault(display_name, []).append(
-                    {"command": command_name, "desc": desc, "permission": permission}
-                )
+                item = {
+                    "command": command_name,
+                    "desc": desc,
+                    "permission": permission,
+                    "aliases": aliases,
+                }
+                seen[key] = item
+                result.setdefault(display_name, []).append(item)
         return result

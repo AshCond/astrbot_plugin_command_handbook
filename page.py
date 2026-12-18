@@ -238,9 +238,21 @@ a{color:inherit}
 
 /* 粘性分区导航：底色跟页面底色一致，再加一条分隔线，
    不然宽屏下像一条没画完的色块 */
-#nav{position:sticky;top:0;z-index:20;margin:18px -4px 0;padding:10px 4px;
-  display:flex;gap:8px;overflow-x:auto;scrollbar-width:none;
-  background:rgba(236,242,249,.94);border-bottom:1px solid var(--line)}
+/* 搜索栏 + 分区导航一起吸顶：指令多的时候不用滚回顶部才能搜 */
+#sticky{position:sticky;top:0;z-index:20;margin:18px -4px 0;padding:10px 4px 8px;
+  background:rgba(236,242,249,.94);border-bottom:1px solid var(--line);
+  backdrop-filter:blur(8px)}
+.searchbar{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.searchbar input{flex:1 1 auto;min-width:0;border:1px solid var(--line);border-radius:10px;
+  background:#fff;padding:9px 12px;font:inherit;font-size:14px;line-height:1.4;color:var(--ink);
+  outline:none;transition:border-color .18s var(--ease),box-shadow .18s var(--ease)}
+.searchbar input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(47,128,216,.14)}
+.searchbar input::placeholder{color:var(--ink-3)}
+.qclear{border:1px solid var(--line);background:#FBFCFE;color:var(--ink-2);font:inherit;
+  font-size:12px;line-height:1;padding:7px 10px;border-radius:8px;cursor:pointer;white-space:nowrap}
+.qclear:hover{border-color:var(--accent);color:var(--accent)}
+.qcount{font-size:12px;color:var(--ink-3);white-space:nowrap;min-width:4.5em;text-align:right}
+#nav{margin:0;display:flex;gap:8px;overflow-x:auto;scrollbar-width:none}
 #nav::-webkit-scrollbar{display:none}
 #nav a{flex:0 0 auto;text-decoration:none;font-size:13px;color:var(--ink-2);
   border:1px solid var(--line);border-radius:999px;padding:6px 14px;
@@ -263,6 +275,9 @@ section{margin-top:34px;scroll-margin-top:76px}
   padding-right:54px;
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .cmd .d{margin-top:5px;color:var(--ink-2);font-size:13.5px;overflow-wrap:anywhere}
+.cmd .a{margin-top:3px;color:var(--ink-3);font-size:12px;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+.noresult{margin:28px 0 0;text-align:center;color:var(--ink-3);font-size:14px}
 
 /* 一键复制。默认就看得见——之前写成 opacity:0 靠 hover，
    结果电脑端打开的人根本不知道有这功能。桌面降为半透明，移上去变实。 */
@@ -495,6 +510,75 @@ SCRIPT = """
     secs.forEach(function(s){mark.observe(s)});
   }
 
+  // 指令搜索：纯本地过滤，不发任何网络请求。
+  var qInput=document.getElementById('q');
+  var qClear=document.getElementById('qclear');
+  var qCount=document.getElementById('qcount');
+  var qEmpty=document.getElementById('empty');
+  var qNav=document.getElementById('nav');
+  var qCards=[].slice.call(document.querySelectorAll('.cmd'));
+  function applyFilter(){
+    if(!qInput){return}
+    var raw=qInput.value.trim();
+    var tokens=raw.toLowerCase().split(/\\s+/).filter(Boolean)
+      .map(function(t){return t.replace(/^\\/+/,'')}).filter(Boolean);
+    var shown=0;
+    qCards.forEach(function(card){
+      var hay=card.getAttribute('data-search')||'';
+      var ok=true;
+      for(var i=0;i<tokens.length;i++){
+        if(hay.indexOf(tokens[i])===-1){ok=false;break}
+      }
+      if(ok){card.removeAttribute('hidden')}else{card.setAttribute('hidden','')}
+      if(ok){shown++}
+    });
+    var visibleSections=0;
+    secs.forEach(function(sec){
+      var count=sec.querySelectorAll('.cmd:not([hidden])').length;
+      if(count>0){sec.removeAttribute('hidden');visibleSections++}
+      else{sec.setAttribute('hidden','')}
+      var num=sec.querySelector('.n');
+      if(num){num.textContent=count+' 条'}
+      var link=byId[sec.id];
+      if(link){
+        if(count>0){link.removeAttribute('hidden')}else{link.setAttribute('hidden','')}
+      }
+    });
+    if(qNav){
+      if(visibleSections>0){qNav.removeAttribute('hidden')}else{qNav.setAttribute('hidden','')}
+    }
+    if(qCount){qCount.textContent=tokens.length?('找到 '+shown+' 条'):('共 '+qCards.length+' 条')}
+    if(qClear){
+      if(raw){qClear.removeAttribute('hidden')}else{qClear.setAttribute('hidden','')}
+    }
+    if(qEmpty){
+      if(tokens.length&&shown===0){qEmpty.removeAttribute('hidden')}
+      else{qEmpty.setAttribute('hidden','')}
+    }
+  }
+  if(qInput){
+    qInput.addEventListener('input',applyFilter);
+    if(qClear){
+      qClear.addEventListener('click',function(){
+        qInput.value='';applyFilter();qInput.focus();
+      });
+    }
+    document.addEventListener('keydown',function(e){
+      var tag=(e.target&&e.target.tagName)||'';
+      var typing=(tag==='INPUT'||tag==='TEXTAREA'||!!(e.target&&e.target.isContentEditable));
+      if(e.key==='/'&&!typing&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
+        e.preventDefault();qInput.focus();qInput.select();return;
+      }
+      if((e.ctrlKey||e.metaKey)&&(e.key==='k'||e.key==='K')){
+        e.preventDefault();qInput.focus();qInput.select();return;
+      }
+      if(e.key==='Escape'&&document.activeElement===qInput){
+        qInput.value='';applyFilter();qInput.blur();
+      }
+    });
+    applyFilter();
+  }
+
   // 一键复制指令。http 下 clipboard API 不可用，退回 execCommand。
   var copies=[].slice.call(document.querySelectorAll('.copy'));
   copies.forEach(function(btn){
@@ -556,7 +640,15 @@ ${intro}<div id="bar"></div>
     </div>
   </header>
   ${rules}
-  <nav id="nav">${nav}</nav>
+  <div id="sticky">
+    <div class="searchbar" role="search">
+      <input id="q" type="search" placeholder="搜索指令 / 别名 / 描述 / 插件" autocomplete="off" spellcheck="false" aria-label="搜索指令">
+      <button id="qclear" class="qclear" type="button" hidden>清空</button>
+      <span id="qcount" class="qcount" aria-live="polite"></span>
+    </div>
+    <nav id="nav">${nav}</nav>
+  </div>
+  <p class="noresult" id="empty" hidden>没有找到匹配的指令，换个关键词试试。</p>
   ${body}
   <p class="foot">${footer}</p>
 </div>
@@ -586,19 +678,40 @@ def _nav_links(sections) -> str:
 def _section_blocks(sections) -> str:
     chunks = []
     for index, (name, commands) in enumerate(sections):
-        cards = "".join(
-            '<div class="cmd"><div class="k">/{}</div>{}'
-            '<button class="copy" type="button" data-cmd="{}">复制</button></div>'.format(
-                _esc(command),
-                f'<div class="d">{_esc(desc)}</div>' if desc else "",
-                _esc("/" + str(command)),
+        cards = []
+        for row in commands:
+            command = str(row.get("command") or "")
+            desc = str(row.get("desc") or "")
+            aliases = [
+                str(alias).strip()
+                for alias in (row.get("aliases") or [])
+                if str(alias).strip()
+            ]
+            plugin = str(row.get("plugin") or name)
+            alias_html = (
+                '<div class="a">别名：'
+                + "、".join("/" + _esc(alias) for alias in aliases)
+                + "</div>"
+                if aliases
+                else ""
             )
-            for command, desc in commands
-        )
+            # 搜索范围：分区名 + 原插件名 + 主命令 + 别名 + 描述。
+            # 单指令插件会被并进「常用小指令」，靠 plugin 字段仍能按插件名搜到。
+            haystack = " ".join([name, plugin, command, *aliases, desc]).lower()
+            cards.append(
+                '<div class="cmd" data-search="{}"><div class="k">/{}</div>{}'
+                '<button class="copy" type="button" data-cmd="{}">复制</button>{}</div>'.format(
+                    _esc(haystack),
+                    _esc(command),
+                    f'<div class="d">{_esc(desc)}</div>' if desc else "",
+                    _esc("/" + command),
+                    alias_html,
+                )
+            )
         chunks.append(
             f'<section id="s{index}" class="reveal" style="--i:{min(index + 2, 6)}">'
             f'<h2 class="sec-h">{_esc(name)}<span class="n">{len(commands)} 条</span></h2>'
-            f'<div class="grid">{cards}</div></section>'
+            f'<div class="grid">{"".join(cards)}</div></section>'
         )
     return "".join(chunks)
 

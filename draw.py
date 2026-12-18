@@ -207,9 +207,17 @@ class HelpImageRenderer:
 
             # 指令卡片流入网格：每行 cols 张，图片高度随栏数倍减
             cells = []
-            for cmd, desc in cmds:
-                cmd_lines = self._wrap_by_width(cmd, self.font_cmd, text_w)
-                desc_lines = self._wrap_by_width(desc or "", self.font_desc, text_w)
+            for row in cmds:
+                cmd = str(row.get("command") or "").strip()
+                desc = str(row.get("desc") or "").strip()
+                aliases = [str(a).strip() for a in (row.get("aliases") or []) if str(a).strip()]
+                # 图片里的指令必须带 /：不带前缀用户照着打不出来。
+                cmd_lines = self._wrap_by_width("/" + cmd, self.font_cmd, text_w)
+                desc_text = desc
+                if aliases:
+                    alias_line = "别名：" + " ".join("/" + alias for alias in aliases)
+                    desc_text = " · ".join(part for part in (alias_line, desc) if part)
+                desc_lines = self._wrap_by_width(desc_text, self.font_desc, text_w)
                 cmd_h = len(cmd_lines) * cmd_line_h
                 desc_h = len(desc_lines) * desc_line_h if desc_lines else 0
                 content_h = cmd_h + (CELL_CMD_DESC_GAP + desc_h if desc_lines else 0)
@@ -599,22 +607,39 @@ def _parse_pair_list(raw, limit: int = 1) -> List[Tuple[str, str]]:
     return pairs
 
 
-def _group_sections(config, plugin_commands: Dict[str, List[dict]]) -> List[Tuple[str, List[Tuple[str, Optional[str]]]]]:
-    blacklist = set(getattr(config, "plugin_blacklist", []) or [])
-    sections: List[Tuple[str, List[Tuple[str, Optional[str]]]]] = []
+def _group_sections(config, plugin_commands: Dict[str, List[dict]]) -> List[Tuple[str, List[dict]]]:
+    """把指令表整理成图鉴分区。
 
-    single_cmds: List[Tuple[str, Optional[str]]] = []
-    multi: List[Tuple[str, List[Tuple[str, Optional[str]]]]] = []
+    每行是 dict：command（主命令，可能含指令组前缀）、desc、aliases（别名列表）、
+    plugin（来源插件名，单指令被合并进「常用小指令」后仍能用来搜索）。
+    """
+    blacklist = set(getattr(config, "plugin_blacklist", []) or [])
+    sections: List[Tuple[str, List[dict]]] = []
+
+    single_cmds: List[dict] = []
+    multi: List[Tuple[str, List[dict]]] = []
     for plugin_name, cmds in plugin_commands.items():
         if not cmds or plugin_name in blacklist:
             continue
         rows = []
         for item in cmds:
-            cmd = str(item.get("command") or "").strip()
+            cmd = str(item.get("command") or "").strip().lstrip("/").strip()
             if not cmd:
                 continue
-            desc = str(item.get("desc") or "").strip() or None
-            rows.append((cmd, desc))
+            desc = str(item.get("desc") or "").strip()
+            aliases = [
+                str(a).strip().lstrip("/").strip()
+                for a in (item.get("aliases") or [])
+                if str(a).strip().lstrip("/").strip()
+            ]
+            rows.append(
+                {
+                    "command": cmd,
+                    "desc": desc,
+                    "aliases": aliases,
+                    "plugin": plugin_name,
+                }
+            )
         if not rows:
             continue
         if len(rows) == 1:
@@ -629,5 +654,19 @@ def _group_sections(config, plugin_commands: Dict[str, List[dict]]) -> List[Tupl
 
     custom_pairs = _parse_pair_list(getattr(config, "custom_cmds", None))
     if custom_pairs:
-        sections.append(("自定义命令", custom_pairs))
+        sections.append(
+            (
+                "自定义命令",
+                [
+                    {
+                        "command": cmd.strip().lstrip("/").strip(),
+                        "desc": desc,
+                        "aliases": [],
+                        "plugin": "自定义命令",
+                    }
+                    for cmd, desc in custom_pairs
+                    if cmd.strip().lstrip("/").strip()
+                ],
+            )
+        )
     return sections
