@@ -123,7 +123,7 @@ def flatten_to_opaque(src_path: Path, dst_path: Path) -> Optional[str]:
 class StyleStore:
     """管理帮助图的自定义样式：颜色、标题、背景图、Logo。
 
-    数据落在 data/plugin_data/help_dex/，插件升级不会丢失。
+    数据落在 data/plugin_data/astrbot_plugin_command_handbook/，插件升级不会丢失。
     """
 
     def __init__(self, data_dir: Path):

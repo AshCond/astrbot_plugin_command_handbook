@@ -702,7 +702,7 @@ def build_page_payload(*, config, style: StyleStore, commands, group_id: str = "
     override = parse_group_override(config, group_id)
     return {
         "title": override.get("title") or style.effective_title(
-            str(getattr(config, "title_help", "") or "").strip() or "指令图鉴"
+            str(getattr(config, "title_help", "") or "").strip() or "指令速查手册"
         ),
         "subtitle": override.get("subtitle") or style.effective_subtitle(
             str(getattr(config, "title_desc", "") or "").strip()
@@ -1230,7 +1230,7 @@ async def ensure_cloudflared() -> str:
                     continue
                 tmp_path.replace(CLOUDFLARED_BIN)
                 logger.info(
-                    "[help_dex] cloudflared 已自动安装：{}（{}，来自 {}）".format(
+                    "[command_handbook] cloudflared 已自动安装：{}（{}，来自 {}）".format(
                         CLOUDFLARED_BIN, asset, base.split("/")[2]
                     )
                 )
@@ -1344,7 +1344,7 @@ class TunnelManager:
                     continue
                 tmp_path.replace(CPOLAR_BIN)
                 logger.info(
-                    "[help_dex] cpolar 已自动安装：{}（{}）".format(CPOLAR_BIN, arch)
+                    "[command_handbook] cpolar 已自动安装：{}（{}）".format(CPOLAR_BIN, arch)
                 )
                 return str(CPOLAR_BIN)
             except Exception as exc:
@@ -1670,7 +1670,7 @@ def page_footer(config) -> str:
     之前用 metadata 里的 display_name，那是面板上的内部名，直接贴到公网页面
     等于告诉别人这是个什么插件。改用配置里的标题。
     """
-    title = str(getattr(config, "title_help", "") or "").strip() or "指令图鉴"
+    title = str(getattr(config, "title_help", "") or "").strip() or "指令速查手册"
     version = _read_metadata_value("version").lstrip("v") or "0.1.0"
     author = _read_metadata_value("author")
     return " · ".join(part for part in (title, "v" + version, author) if part)

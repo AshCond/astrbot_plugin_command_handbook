@@ -74,7 +74,7 @@ class HelpImageRenderer:
         self.config = config
         self.style = style
         self.bot_id = (str(bot_id).strip() or None) if bot_id is not None else None
-        self.display_name = _read_metadata_value("display_name") or "指令图鉴"
+        self.display_name = _read_metadata_value("display_name") or "指令速查手册"
         version = _read_metadata_value("version")
         self.version = version[1:] if version.lower().startswith("v") else version or "0.1.0"
         self.author = _read_metadata_value("author") or "娜莉灵"
@@ -87,7 +87,7 @@ class HelpImageRenderer:
         self.font_footer = ImageFont.truetype(FONT_PATH, 13)
 
         self.title_text = style.effective_title(
-            str(getattr(config, "title_help", "") or "").strip() or "指令图鉴"
+            str(getattr(config, "title_help", "") or "").strip() or "指令速查手册"
         )
         self.subtitle_text = style.effective_subtitle(
             str(getattr(config, "title_desc", "") or "").strip() or "这里收录了我会的所有指令"

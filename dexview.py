@@ -54,7 +54,7 @@ DEMO_SECTIONS = {
     ],
 }
 
-ROUTE_PREFIX = "/help_dex"
+ROUTE_PREFIX = "/astrbot_plugin_command_handbook"
 
 
 def _hex_of(style: StyleStore, key: str) -> str:
@@ -92,7 +92,7 @@ def _render_preview_png(style: StyleStore, config, bot: str) -> Optional[bytes]:
     try:
         return render_help_image(config, style, DEMO_SECTIONS, bot_id=bot or None)
     except Exception as exc:
-        logger.warning(f"[help_dex] 面板预览渲染失败: {exc}")
+        logger.warning(f"[command_handbook] 面板预览渲染失败: {exc}")
         return None
 
 
@@ -111,7 +111,7 @@ class DexViewApi:
         reg(f"{ROUTE_PREFIX}/style", self.api_style_get, ["GET"], "读取图鉴外观当前值")
         reg(f"{ROUTE_PREFIX}/style", self.api_style_post, ["POST"], "保存图鉴外观")
         reg(f"{ROUTE_PREFIX}/preview", self.api_preview, ["GET"], "渲染预览图")
-        logger.info("[help_dex] 面板页接口已注册")
+        logger.info("[command_handbook] 面板页接口已注册")
 
     # ---------- 读 ----------
 
@@ -127,7 +127,7 @@ class DexViewApi:
                 _snapshot(self.plugin.style, self.plugin.config, known, bot)
             )
         except Exception as exc:
-            logger.warning(f"[help_dex] 面板读取失败: {exc}")
+            logger.warning(f"[command_handbook] 面板读取失败: {exc}")
             return error_response("读取失败", status_code=500)
 
     async def api_preview(self):
@@ -135,7 +135,7 @@ class DexViewApi:
             bot = str(request.query.get("bot", "") or "").strip()
             png = _render_preview_png(self.plugin.style, self.plugin.config, bot)
         except Exception as exc:
-            logger.warning(f"[help_dex] 面板预览失败: {exc}")
+            logger.warning(f"[command_handbook] 面板预览失败: {exc}")
             return error_response("渲染失败", status_code=500)
         if not png:
             return error_response("渲染失败", status_code=500)
@@ -223,7 +223,7 @@ class DexViewApi:
             except Exception as exc:
                 # 存盘失败不影响本次生效，但必须说一声，
                 # 不然用户会以为设好了、重启后又变回去。
-                logger.warning(f"[help_dex] 面板保存 {key} 失败: {exc}")
+                logger.warning(f"[command_handbook] 面板保存 {key} 失败: {exc}")
                 return json_response(
                     {"ok": True, "warn": "生效了，但写进配置文件失败",
                      **_snapshot(style, self.plugin.config, known, bot)}

@@ -51,10 +51,10 @@ from .page import (
     sanitize_access_key,
 )
 from .style import COLOR_KEYS, StyleStore, background_file_name
-PLUGIN_NAME = "help_dex"
+PLUGIN_NAME = "astrbot_plugin_command_handbook"
 
 # 这两个是框架本体与内置提醒，不该被当成「插件的指令」列出来。
-# 注意：不要把自己（help_dex）加进来——那会让图鉴里一条自己的指令都没有，
+# 注意：不要把自己（command_handbook）加进来——那会让图鉴里一条自己的指令都没有，
 # 用户连「怎么用图鉴」都没处看。
 SKIP_STARS = {"astrbot", "astrbot-reminder"}
 
@@ -98,7 +98,7 @@ _IMAGE_SIGNATURES = (
     (b"RIFF", ".webp"),
 )
 
-HELP_TEXT = """📖 指令图鉴
+HELP_TEXT = """📖 指令速查手册
 
 用：/帮助图鉴 发一张图；群里只 @ 我 也发。
 
@@ -130,7 +130,7 @@ AstrBot 面板 → 左下「扩展功能」→「图鉴外观」。
 /图鉴页面 [群号] —— 看某群网页配置
 /图鉴诊断 —— 排查进群不发链接
 
-数据在 data/plugin_data/help_dex/，升级不丢。"""
+数据在 data/plugin_data/astrbot_plugin_command_handbook/，升级不丢。"""
 
 NO_IMAGE_TIP = "⚠️ 没找到图片。用法：/{} + 图片（或直接发图片链接）"
 
@@ -139,10 +139,10 @@ class _BotGroupJoinFilter(CustomFilter):
     """只认「机器人自己进群/被移出群」两件事。
 
     为什么不用 EventMessageType.ALL：框架里每个 handler 跑完都会执行
-    `event.clear_result()`，而 ALL 匹配**所有**群消息——help_dex 在每条消息上
+    `event.clear_result()`，而 ALL 匹配**所有**群消息——command_handbook 在每条消息上
     都执行一次、清一次结果，会把排在后面的插件（比如自主社交）的结果清掉。
 
-    精确匹配后，平时 help_dex 的 handler 根本不会被激活；只有机器人自己
+    精确匹配后，平时 command_handbook 的 handler 根本不会被激活；只有机器人自己
     被拉进群或被踢出群时才进来。
     """
 
@@ -221,7 +221,7 @@ def _discard_temp(path: Optional[str]) -> None:
     PLUGIN_NAME,
     "娜莉灵",
     "一条指令，把机器人会的一切画成一张简洁亮色图鉴。群里@一下就发图；配色在 AstrBot 面板里拖个色块就生效、带实时预览，不用碰文件不用重启。同机多 bot 各自独立：每个 bot 可以有自己的背景图，谁进群就从谁嘴里发图鉴，不会串到别的 bot 上。背景图一律拍平为不透明，可强制浅色基调，再深的背景图也是亮版面。被拉进群时会自动发一条链接，指向一个只给自己人看的浅色网页版图鉴，并顺手掐掉进群那一刻的 LLM 调用。公网默认走 cloudflared 快隧道：不用注册、不用登录、不用实名，插件自己下载客户端、自动拉起、地址变了自动回写",
-    _read_metadata_value("version") or "0.99.9",
+    _read_metadata_value("version") or "0.99.10",
 )
 class HelpDexPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -319,14 +319,14 @@ class HelpDexPlugin(Star):
         self._view_api = DexViewApi(self)
         self._view_api.register()
         if not self._cfg_bool("page_enabled", True):
-            logger.info("[help_dex] 欢迎页服务已在配置里关闭")
+            logger.info("[command_handbook] 欢迎页服务已在配置里关闭")
             return
         key = sanitize_access_key(self._cfg("page_access_key", ""))
         if not key:
             key = generate_access_key()
             self.config["page_access_key"] = key
             self._save_config()
-            logger.info("[help_dex] 已生成页面访问密钥")
+            logger.info("[command_handbook] 已生成页面访问密钥")
         preferred = self._cfg_int("page_port", DEFAULT_PORT)
         self.server = PageServer(
             self.style, key, preferred, self._page_payload, config=self.config
@@ -334,14 +334,14 @@ class HelpDexPlugin(Star):
         try:
             port = await self.server.start()
         except Exception as exc:
-            logger.error(f"[help_dex] 欢迎页服务启动失败：{exc}")
+            logger.error(f"[command_handbook] 欢迎页服务启动失败：{exc}")
             self.server = None
             return
-        logger.info(f"[help_dex] 欢迎页服务已启动：http://127.0.0.1:{port}/{key}/")
+        logger.info(f"[command_handbook] 欢迎页服务已启动：http://127.0.0.1:{port}/{key}/")
         if not self._base_url():
             raw = self._cfg_str("public_base_url")
             if raw:
-                logger.error("[help_dex] " + LOOPBACK_HINT)
+                logger.error("[command_handbook] " + LOOPBACK_HINT)
         # 隧道放后台拉：首次会自动下载 cpolar（十几 MB），网络不好要几分钟，
         # 不能卡住插件加载；轮询与指令在这期间照常可用。
         if self._tunnel_task is None or self._tunnel_task.done():
@@ -363,7 +363,7 @@ class HelpDexPlugin(Star):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning(f"[help_dex] 隧道初始化异常（不影响其他功能）：{exc}")
+            logger.warning(f"[command_handbook] 隧道初始化异常（不影响其他功能）：{exc}")
 
     async def _restore_tunnel_inner(self, port: int) -> None:
         """启动时把隧道拉回来。
@@ -378,36 +378,36 @@ class HelpDexPlugin(Star):
         不然配置里躺着一个已失效的地址，入群发出去就是死链。
         """
         if not self._cfg_bool("tunnel_autostart", True):
-            logger.info("[help_dex] tunnel_autostart 是关的，启动时不自动拉隧道")
+            logger.info("[command_handbook] tunnel_autostart 是关的，启动时不自动拉隧道")
             return
         mode = self._cfg_str("tunnel_mode", "quick").lower()
         raw = self._cfg_str("public_base_url")
         if self._base_url() and not (is_cpolar_url(raw) or is_cloudflare_url(raw)):
             # 用户自己配了反代/其他公网地址：不动它
-            logger.info("[help_dex] 对外地址不是插件拉的隧道，请自行确认反代指向本机端口")
+            logger.info("[command_handbook] 对外地址不是插件拉的隧道，请自行确认反代指向本机端口")
             return
         # 自动选择：用户显式指定 mode 时听他的；否则配了 cpolar token 就用
         # cpolar（国内快），没配就走 cloudflared 快隧道。
         if mode == "auto":
             mode = "cpolar" if TunnelManager.has_token() else "quick"
         if mode not in ("quick", "cpolar"):
-            logger.warning(f"[help_dex] tunnel_mode 配成了 {mode}，按 quick 处理")
+            logger.warning(f"[command_handbook] tunnel_mode 配成了 {mode}，按 quick 处理")
             mode = "quick"
         if mode == "cpolar" and not TunnelManager.has_token():
             # 想用 cpolar 但没 token：退回快隧道，别让人白等
-            logger.info("[help_dex] 没配 cpolar token，先用 cloudflared 快隧道")
+            logger.info("[command_handbook] 没配 cpolar token，先用 cloudflared 快隧道")
             mode = "quick"
         if mode == "quick":
-            logger.info("[help_dex] 正在拉起 cloudflared 快隧道（没装会自动下载）…")
+            logger.info("[command_handbook] 正在拉起 cloudflared 快隧道（没装会自动下载）…")
         else:
-            logger.info("[help_dex] 正在拉起 cpolar 隧道…")
+            logger.info("[command_handbook] 正在拉起 cpolar 隧道…")
         try:
             url = await self._tunnel.start(port, mode=mode)
         except Exception as exc:
-            logger.warning(f"[help_dex] 隧道自动拉起失败：{exc}")
+            logger.warning(f"[command_handbook] 隧道自动拉起失败：{exc}")
             return
         if url != raw:
-            logger.info(f"[help_dex] 隧道地址已更新：{raw or '（无）'} → {url}")
+            logger.info(f"[command_handbook] 隧道地址已更新：{raw or '（无）'} → {url}")
         self.config["public_base_url"] = url
         self._save_config()
         self._probe_ok = None
@@ -471,7 +471,7 @@ class HelpDexPlugin(Star):
         try:
             self.config.save_config()
         except Exception as exc:
-            logger.warning(f"[help_dex] 保存配置失败: {exc}")
+            logger.warning(f"[command_handbook] 保存配置失败: {exc}")
 
     def _load_known_groups(self) -> Tuple[Optional[set], Dict[str, set]]:
         """群列表基线。两层：per_bot 那份驱动「哪个 bot 进了哪个群」，
@@ -516,7 +516,7 @@ class HelpDexPlugin(Star):
                 encoding="utf-8",
             )
         except Exception as exc:
-            logger.warning(f"[help_dex] 保存群列表基线失败: {exc}")
+            logger.warning(f"[command_handbook] 保存群列表基线失败: {exc}")
 
     def _platform_instances(self) -> List:
         manager = getattr(self.context, "platform_manager", None)
@@ -561,7 +561,7 @@ class HelpDexPlugin(Star):
                 self._missing_rounds.pop(pair, None)
             moved += 1
             logger.info(
-                f"[help_dex] bot 身份迁移：{old_key} → {new_key}"
+                f"[command_handbook] bot 身份迁移：{old_key} → {new_key}"
                 f"（{len(groups)} 个群的基线已并入）"
             )
         if moved:
@@ -695,7 +695,7 @@ class HelpDexPlugin(Star):
                 )
                 return True
             except Exception as exc:
-                logger.warning(f"[help_dex] bot 直连发送失败({attr}): {exc}")
+                logger.warning(f"[command_handbook] bot 直连发送失败({attr}): {exc}")
                 continue
         return False
 
@@ -733,7 +733,7 @@ class HelpDexPlugin(Star):
                 )
                 return True
             except Exception as exc:
-                logger.warning(f"[help_dex] bot 直连发图失败({attr}): {exc}")
+                logger.warning(f"[command_handbook] bot 直连发图失败({attr}): {exc}")
                 continue
         return False
 
@@ -822,14 +822,14 @@ class HelpDexPlugin(Star):
                         await self.context.send_message(umo, MessageChain([Plain(text)]))
                         return True
                     except Exception as exc:
-                        logger.warning(f"[help_dex] 主动发消息失败({umo}): {exc}")
+                        logger.warning(f"[command_handbook] 主动发消息失败({umo}): {exc}")
                 return False
         for umo in self._session_ums(group_id):
             try:
                 await self.context.send_message(umo, MessageChain([Plain(text)]))
                 return True
             except Exception as exc:
-                logger.warning(f"[help_dex] 主动发消息失败({umo}): {exc}")
+                logger.warning(f"[command_handbook] 主动发消息失败({umo}): {exc}")
         return False
 
     async def _send_image_to_group(self, group_id: str, image: bytes,
@@ -853,7 +853,7 @@ class HelpDexPlugin(Star):
                         await self.context.send_message(umo, chain)
                         return True
                     except Exception as exc:
-                        logger.warning(f"[help_dex] 主动发图失败({umo}): {exc}")
+                        logger.warning(f"[command_handbook] 主动发图失败({umo}): {exc}")
                 return False
         chain = MessageChain([Image.fromBytes(image)])
         for umo in self._session_ums(group_id):
@@ -861,7 +861,7 @@ class HelpDexPlugin(Star):
                 await self.context.send_message(umo, chain)
                 return True
             except Exception as exc:
-                logger.warning(f"[help_dex] 主动发图失败({umo}): {exc}")
+                logger.warning(f"[command_handbook] 主动发图失败({umo}): {exc}")
         return False
 
     async def _deliver_welcome(self, group_id: str,
@@ -892,7 +892,7 @@ class HelpDexPlugin(Star):
         """某个 bot 的列表里冒出新群 = 那个 bot 被拉进去了。
         via_key 是谁进的群；多 bot 同群时只有刚进的那个开口。"""
         who = f"（bot {via_key}）" if via_key else ""
-        logger.info(f"[help_dex] 群 {group_id} 新出现在群列表里{who}，按入群处理")
+        logger.info(f"[command_handbook] 群 {group_id} 新出现在群列表里{who}，按入群处理")
         self._open_quiet(group_id)
         if not self._cfg_bool("welcome_enabled", True):
             return
@@ -918,7 +918,7 @@ class HelpDexPlugin(Star):
             summary = "、".join(
                 "{} {} 个群".format(row["key"], len(row["groups"])) for row in rows
             ) or "没有实例"
-            logger.info(f"[help_dex] 群列表基线：{summary}")
+            logger.info(f"[command_handbook] 群列表基线：{summary}")
             self._known_groups_initialized = True
             self._known_groups = self._union_of(rows)
             self._save_known_groups()
@@ -931,7 +931,7 @@ class HelpDexPlugin(Star):
             prev = self._known_by_bot.get(key)
             if prev is None:
                 logger.info(
-                    f"[help_dex] bot {key} 第一轮：建群基线（{len(current)} 个群），不触发"
+                    f"[command_handbook] bot {key} 第一轮：建群基线（{len(current)} 个群），不触发"
                 )
                 self._known_by_bot[key] = current
                 continue
@@ -949,7 +949,7 @@ class HelpDexPlugin(Star):
                     self._forget_group(gid)
                     self._save_seen_groups()
                     logger.info(
-                        f"[help_dex] 群 {gid} 连续 {streak} 轮不在 bot {key} 列表里，按退出清理"
+                        f"[command_handbook] 群 {gid} 连续 {streak} 轮不在 bot {key} 列表里，按退出清理"
                     )
                 else:
                     self._missing_rounds[pair] = streak
@@ -987,7 +987,7 @@ class HelpDexPlugin(Star):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning(f"[help_dex] 群列表轮询异常: {exc}")
+                logger.warning(f"[command_handbook] 群列表轮询异常: {exc}")
             await asyncio.sleep(GROUP_POLL_INTERVAL)
 
     def _forget_group(self, group_id: str) -> None:
@@ -1010,11 +1010,11 @@ class HelpDexPlugin(Star):
         if group_id:
             self._forget_group(group_id)
             self._save_seen_groups()
-            logger.info(f"[help_dex] 机器人离开群 {group_id}，已清理入群去重状态")
+            logger.info(f"[command_handbook] 机器人离开群 {group_id}，已清理入群去重状态")
 
     def _start_group_poll(self) -> None:
         if not self._cfg_bool("group_poll", True):
-            logger.info("[help_dex] 群列表轮询已在配置里关闭")
+            logger.info("[command_handbook] 群列表轮询已在配置里关闭")
             return
         if self._poller is not None and not self._poller.done():
             return
@@ -1040,7 +1040,7 @@ class HelpDexPlugin(Star):
                 encoding="utf-8",
             )
         except Exception as exc:
-            logger.warning(f"[help_dex] 保存群记录失败: {exc}")
+            logger.warning(f"[command_handbook] 保存群记录失败: {exc}")
 
     def _render_image(self, commands: Optional[Dict[str, List[dict]]] = None,
                       bot_id: Optional[str] = None) -> Optional[bytes]:
@@ -1050,7 +1050,7 @@ class HelpDexPlugin(Star):
                 bot_id=bot_id,
             )
         except Exception as exc:
-            logger.error(f"[help_dex] 渲染帮助图失败: {exc}")
+            logger.error(f"[command_handbook] 渲染帮助图失败: {exc}")
             return None
 
     def _bot_id_for(self, event: AstrMessageEvent) -> Optional[str]:
@@ -1118,7 +1118,7 @@ class HelpDexPlugin(Star):
         kind = classify_base_url(base)
         if kind:
             logger.error(
-                f"[help_dex] 「对外访问地址」填的是 {base}（{kind}），"
+                f"[command_handbook] 「对外访问地址」填的是 {base}（{kind}），"
                 "群里的人打不开，已当没填处理。"
             )
             return ""
@@ -1182,9 +1182,9 @@ class HelpDexPlugin(Star):
                 continue
             self._probe_ok = ok
             self._probed_at = time.time()
-            logger.info(f"[help_dex] 对外地址探测结果: {'通' if ok else '不通'}（{probe_url}）")
+            logger.info(f"[command_handbook] 对外地址探测结果: {'通' if ok else '不通'}（{probe_url}）")
             return ok
-        logger.info(f"[help_dex] 探测对外地址不通（试了 {retries} 次）: {last_error}")
+        logger.info(f"[command_handbook] 探测对外地址不通（试了 {retries} 次）: {last_error}")
         self._probe_ok = False
         self._probed_at = time.time()
         return False
@@ -1203,7 +1203,7 @@ class HelpDexPlugin(Star):
             self._save_config()
             self._probe_ok = None
             self._probed_at = 0.0
-            logger.info(f"[help_dex] 隧道地址已更新并写回配置：{url}")
+            logger.info(f"[command_handbook] 隧道地址已更新并写回配置：{url}")
         # 新域名的 DNS 要在全球 CDN 上传播，本机探测会连续超时。
         # 不起个后台任务去等它，用户看到的就永远是「不通」，然后反复手发
         # /图鉴隧道 开——那就不叫自启。这里主动重试到通为止。
@@ -1422,7 +1422,7 @@ class HelpDexPlugin(Star):
             group_id, joined = self._detect_group_join(event)
         except Exception as exc:
             # 这里的异常会被框架当异常消息发到群里，必须自己吃掉
-            logger.warning(f"[help_dex] 入群检测异常: {exc}")
+            logger.warning(f"[command_handbook] 入群检测异常: {exc}")
             return
         if not joined:
             return
@@ -1431,11 +1431,11 @@ class HelpDexPlugin(Star):
         self._open_quiet(group_id)
         if not self._claim_group(group_id):
             logger.info(
-                f"[help_dex] 群 {group_id} 这次又收到入群事件，"
+                f"[command_handbook] 群 {group_id} 这次又收到入群事件，"
                 "静默窗口已重开，引导不重复发。"
             )
             return
-        logger.info(f"[help_dex] 群 {group_id} 触发入群引导")
+        logger.info(f"[command_handbook] 群 {group_id} 触发入群引导")
         # 事件上的 self_id 就是「刚进群的 bot」。欢迎语必须从那 bot 自己嘴里发，
         # 不能让同机另一个 bot 替它开口。
         # `_bot_id_for` 除了取 QQ，还会顺手把 QQ ↔ platform_id 学下来——
@@ -1473,7 +1473,7 @@ class HelpDexPlugin(Star):
         try:
             await event.send(chain)
         except Exception as exc:
-            logger.warning(f"[help_dex] 发送入群欢迎语失败: {exc}")
+            logger.warning(f"[command_handbook] 发送入群欢迎语失败: {exc}")
 
     @filter.on_waiting_llm_request()
     async def guard_llm(self, event: AstrMessageEvent):
@@ -1496,7 +1496,7 @@ class HelpDexPlugin(Star):
             event.stop_event()
 
     # -------------------- 对外指令 --------------------
-    @filter.command("帮助图鉴", alias={"指令图鉴"})
+    @filter.command("帮助图鉴", alias={"指令图鉴", "指令速查手册"})
     async def help_image(self, event: AstrMessageEvent):
         """生成一张收录所有指令的图鉴图片"""
         if not self.collect_commands():
@@ -1519,7 +1519,7 @@ class HelpDexPlugin(Star):
 
     @filter.custom_filter(_OnlyAtBotFilter)
     async def at_only_help(self, event: AstrMessageEvent):
-        """群里只 @ 机器人（不带任何文字）时，直接发送指令图鉴。
+        """群里只 @ 机器人（不带任何文字）时，直接发送指令速查手册。
 
         「是不是只 @ 了机器人」由 _OnlyAtBotFilter 在激活阶段就判完了。
         """
@@ -1545,7 +1545,7 @@ class HelpDexPlugin(Star):
 
     @filter.command("图鉴帮助")
     async def plugin_help(self, event: AstrMessageEvent):
-        """查看指令图鉴自己的用法"""
+        """查看指令速查手册自己的用法"""
         yield event.plain_result(HELP_TEXT)
 
     # -------------------- 管理员指令 --------------------
@@ -1702,7 +1702,7 @@ class HelpDexPlugin(Star):
             return
         if not arg:
             yield event.plain_result(
-                f"用法：/图鉴标题 <文字>（当前：{self.style.effective_title(str(getattr(self.config, 'title_help', '') or '指令图鉴'))}）"
+                f"用法：/图鉴标题 <文字>（当前：{self.style.effective_title(str(getattr(self.config, 'title_help', '') or '指令速查手册'))}）"
             )
             return
         self.style.set_title(arg)
@@ -2089,7 +2089,7 @@ class HelpDexPlugin(Star):
             yield event.plain_result(f"❌ 没开成：\n{exc}")
             return
         except Exception as exc:
-            logger.error(f"[help_dex] 拉起隧道异常: {exc}")
+            logger.error(f"[command_handbook] 拉起隧道异常: {exc}")
             yield event.plain_result(f"❌ 没开成：{exc}")
             return
         self.config["public_base_url"] = url
@@ -2375,7 +2375,7 @@ class HelpDexPlugin(Star):
             try:
                 path = await comp.convert_to_file_path()
             except Exception as exc:
-                logger.warning(f"[help_dex] 图片转存失败: {exc}")
+                logger.warning(f"[command_handbook] 图片转存失败: {exc}")
                 continue
             if path and os.path.isfile(path):
                 return str(path), None, False
@@ -2397,7 +2397,7 @@ class HelpDexPlugin(Star):
                     content_type = resp.headers.get("Content-Type", "")
                     data = await resp.read()
         except Exception as exc:
-            logger.warning(f"[help_dex] 下载图片失败: {exc}")
+            logger.warning(f"[command_handbook] 下载图片失败: {exc}")
             return None
         if len(data) > _MAX_DOWNLOAD_BYTES or not data:
             return None
@@ -2411,7 +2411,7 @@ class HelpDexPlugin(Star):
                 if data.startswith(signature):
                     ext = sig_ext
                     break
-        fd, path = tempfile.mkstemp(suffix=ext, prefix="help_dex_")
+        fd, path = tempfile.mkstemp(suffix=ext, prefix="command_handbook_")
         try:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
@@ -2535,7 +2535,7 @@ class HelpDexPlugin(Star):
         try:
             stars = [star for star in self.context.get_all_stars() if star.activated]
         except Exception as exc:
-            logger.error(f"[help_dex] 获取插件列表失败: {exc}")
+            logger.error(f"[command_handbook] 获取插件列表失败: {exc}")
             return {}
 
         name_map = self._display_name_map()
